@@ -12,12 +12,30 @@ Works on **iPhone (Safari)** and **Android (Chrome)** from the same link. On And
 
 | Mode / feature | What you hear |
 |---|---|
-| **Walk** | "Wall ahead, about 3 metres. More space on your right.", "Door ahead, very close", "Pole ahead", "Steps ahead", "Kerb ahead. Road in about 4 metres.", "Person ahead, about 3 metres", "Bike on your left", "Path clear". Beeps speed up as the nearest obstacle in your path gets closer. |
+| **Walk** | One short instruction at a time, only when it changes: **"Go straight."** · **"Wall ahead. Bear left."** / **"Person ahead. Go right."** · **"Way open to your left. Turn left slowly."** · **"Wall in 3 metres. Slow down."** · **"Stop. Door ahead. Then go left."** · **"Stop. Wall ahead. Sweep the phone slowly left and right to find a way."** It keeps you on the pavement ("Kerb ahead. Bear left.") and warns about cars and bikes close beside you. |
 | **Crossing** | "Signal red. Wait." / "Signal green. Listen for traffic before crossing." and "Crossing stripes to your left. Turn slightly left." (experimental) |
 | **Bus** | Type your bus number. "Bus ahead. Checking the number." then "Your bus, 42, is here." (with a chime) or "Bus 17. Not yours." |
 | **What's ahead?** | One summary of everything it sees right now. |
 | **Read text** | Reads signs, timetables and so on aloud. |
 | **Walk to a place** | Search a destination, then spoken turn-by-turn walking directions, "Which way?" using the compass, and re-routing if you go off course. |
+
+## Sounds and vibration (Walk mode)
+
+Use headphones so you can tell left from right (bone-conduction headphones keep your ears open to traffic).
+
+| You hear | Meaning |
+|---|---|
+| A soft tick every second or so | All good, keep going straight |
+| Beeps in your **left** (or right) ear | Bear or turn that way. Faster beeps = bigger correction |
+| Double beeps on one side | Turn that way: the way on is to that side |
+| Steady medium beeps | Something ahead, slow down |
+| Fast high beeps | Stop |
+
+On Android, cues also vibrate: one buzz = left, three = right, long = stop.
+
+**If it says "Sweep the phone":** stand still and slowly turn the phone left and right, like a cane.
+It remembers openings it sees for a few seconds (using the compass), then tells you which way to turn.
+When you face the opening it says "Go straight".
 
 ## How to try it (no App Store, no Mac, no Xcode)
 
@@ -54,6 +72,12 @@ Everything runs on the phone; video frames are not sent anywhere.
   your left/right". "Path clear" is only said when walkable ground is positively seen at least 5 m ahead.
 - **Object recognition:** TensorFlow.js running COCO-SSD (MobileNet v2) for people, vehicles, bikes, dogs,
   traffic lights and buses, so they get proper names, side warnings, light colours and bus numbers.
+- **Guidance:** a fan of 15 walking lines, each as wide as your body (checked every 12 cm across),
+  is traced over the ground to see how far each stays walkable. Straight clear for 4 m = "Go straight";
+  otherwise the clear line closest to straight ahead gives "Bear/Go left/right"; otherwise an opening
+  remembered from the last 6 seconds of compass directions gives "Way open to your left". Blocked
+  within 2.3 m = "Stop". Instructions change only after being seen in 2–3 analyses in a row, so they
+  don't flicker; obstacles count immediately, "clear" only once it persists.
 - **Distance:** from where things meet the ground, using the camera's field of view, your height and the
   phone's tilt sensor; for people, also from their height in the picture. Expect about ±30%. The phone can't
   see the ground closer than about 2 m when held upright, so anything closer is reported as "very close".

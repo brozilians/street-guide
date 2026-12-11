@@ -77,6 +77,7 @@ const SPOKEN = {
   awning: 'awning', booth: 'booth', bag: 'bag', animal: 'animal', rock: 'rock', sculpture: 'statue',
   'arcade machine': 'machine', 'bulletin board': 'board', canopy: 'canopy', tent: 'tent',
 };
+SPOKEN.road = 'kerb';
 const spoken = label => SPOKEN[label] || 'obstacle';
 const SEG = { worker: null, ready: false, busy: false, failed: false, labels: [], walk: null, road: -1,
   mask: null, w: 0, h: 0, frameW: 0, frameH: 0, ms: 0 };
@@ -99,7 +100,7 @@ async function initSeg() {
       if (m.type === 'ready') SEG.ready = true;
       else if (m.type === 'mask') {
         Object.assign(SEG, { busy: false, mask: m.mask, w: m.w, h: m.h, ms: m.ms });
-        if (S.running) sceneUpdate();
+        if (S.running) guide();
       } else if (m.type === 'error') {
         console.error('segmentation:', m.message);
         SEG.busy = false;
@@ -125,76 +126,193 @@ function pumpSeg() {
   SEG.worker.postMessage({ type: 'run', data: img.data, width: 256, height: 320 }, [img.data.buffer]);
 }
 
-const HALF_WIDTH = 0.4; // metres either side of your centre line (shoulders plus a margin)
-// Walk up a corridor centred at picture position cx. Returns the distance to the first thing that
-// is not walkable ground (0 = right in front of you, Infinity = clear to the horizon,
-// null = can't see the ground) and what it is.
-function scanCorridor(cx) {
-  const { mask, w, h, walk } = SEG;
-  const { tv, th } = cam(SEG.frameW, SEG.frameH);
-  if (groundDist((h - 0.5) / h, tv) === Infinity) return { d: null }; // camera pointing up
-  let run = 0, roadRun = 0, kerb = null;
-  const feet = new Map();
-  for (let r = h - 1; r >= 0; r--) {
-    const d = groundDist((r + 0.5) / h, tv);
-    if (d === Infinity) return { d: Infinity, r, feet: top1(feet), kerb };
-    const hw = HALF_WIDTH / (d * th) / 2;
-    const a = Math.max(0, Math.floor((cx - hw) * w)), b = Math.min(w, Math.ceil((cx + hw) * w));
-    if (b <= a) continue;
-    let bad = 0, road = 0;
-    for (let c = a; c < b; c++) {
-      const v = mask[r * w + c];
-      if (!walk[v]) bad++;
-      if (v === SEG.road) road++;
-      if (r >= h - 4) feet.set(v, (feet.get(v) || 0) + 1);
-    }
-    // Kerb: the ground under you is not road, but the corridor ahead turns into road.
-    if (kerb == null && r < h - 4 && top1(feet) !== SEG.road) {
-      roadRun = road > 0.6 * (b - a) ? roadRun + 1 : 0;
-      if (roadRun >= 2) kerb = groundDist((r + 1.5) / h, tv);
-    }
-    if (bad >= Math.max(1, 0.3 * (b - a))) {
-      if (++run >= 2) {
-        const counts = new Map();
-        for (let rr = r; rr < Math.min(h, r + 4); rr++)
-          for (let c = a; c < b; c++) { const v = mask[rr * w + c]; if (!walk[v]) counts.set(v, (counts.get(v) || 0) + 1); }
-        const atFeet = r >= h - 3;
-        return { d: atFeet ? 0 : groundDist((r + 1.5) / h, tv), cls: top1(counts), r: r + 1, feet: top1(feet), kerb };
+// ---------- Guidance: turn the scene into simple instructions ----------
+// We cast a fan of ~15 straight walking lines across the ground in front of you, each as wide as
+// your body, and measure how far each one stays on walkable ground. From that we pick ONE instruction:
+//   go     - straight ahead is clear for at least GO_D metres          "Go straight."
+//   veer   - straight is blocked, but a slightly different direction is clear  "Bear left." / "Go left."
+//   turn   - everything in view is blocked, but a way was seen to the side a moment ago while you
+//            swept the phone (compass memory), or the ground carries on off the edge of the picture
+//                                                                      "Way open to your left. Turn left slowly."
+//   slow   - blocked a few metres ahead, no way round in view          "Wall in 3 metres. Slow down."
+//   stop   - blocked within STOP_D metres, no way round in view        "Stop. Wall ahead. Turn slowly to find a way."
+// veer/turn also carry "halt" when the obstacle is already very close: "Stop. Wall ahead. Then go left."
+const HALF_WIDTH = 0.35; // metres either side of your centre line
+const GO_D = 4, STOP_D = 2.3, MAX_D = 8, RAYS = 7; // 2*RAYS+1 directions
+const G = { key: '', cand: '', count: 0, said: 0, at: 0, dcs: null, rays: null, smooth: [], feet: -1 };
+// Short memory of what was seen in each compass direction (5° bins), so openings seen while
+// sweeping the phone can be suggested after it points elsewhere. The camera only sees ~40° across.
+const MEM = new Array(72).fill(null), MEM_MS = 6000;
+const OFFSETS = [-1, -2 / 3, -1 / 3, 0, 1 / 3, 2 / 3, 1].map(f => f * 0.35); // across your body width, every ~12 cm
+
+// Ground point (x metres right, z metres ahead) -> position in the picture (0..1), or null if out of view.
+function projectF(x, z, g) {
+  const den = z * g.cp + g.h * g.sp; // depth along the camera's axis
+  if (den <= 0.1) return null;
+  const yf = 0.5 + (g.h * g.cp - z * g.sp) / den / (2 * g.tv);
+  const xf = 0.5 + x / den / (2 * g.th);
+  return yf < 0 || yf >= 1 || xf < 0 || xf >= 1 ? null : [xf, yf];
+}
+function geom() {
+  const { tv, th } = cam(SEG.frameW, SEG.frameH), p = rad(S.pitch);
+  return { tv, th, h: camHeight(), cp: Math.cos(p), sp: Math.sin(p), maxT: Math.atan(th) * 0.8 };
+}
+
+function castRays() {
+  const { mask, w, h, walk } = SEG, g = geom();
+  const feetCount = new Map();
+  for (let r = h - 4; r < h; r++) for (let c = Math.floor(w * 0.3); c < Math.ceil(w * 0.7); c++) {
+    const v = mask[r * w + c]; feetCount.set(v, (feetCount.get(v) || 0) + 1);
+  }
+  G.feet = top1(feetCount);
+  // On the pavement the road counts as "not walkable", which keeps you off it (not in Crossing mode).
+  const avoidRoad = S.mode !== 'crossing' && G.feet !== SEG.road;
+  const ok = v => walk[v] === 1 && !(avoidRoad && v === SEG.road);
+  const rays = [];
+  for (let k = -RAYS; k <= RAYS; k++) {
+    const t = g.maxT * k / RAYS, s = Math.sin(t), c = Math.cos(t);
+    let seen = false, start = 0, free = 0, run = 0, firstBad = 0, cls = -1, exit = false, blocked = false;
+    for (let d = 1; d <= MAX_D + 1e-6; d += 0.25) {
+      let bad = 0, out = 0, lab = -1;
+      for (const o of OFFSETS) {
+        const pt = projectF(d * s + o * c, d * c - o * s, g);
+        if (!pt) { out++; continue; }
+        const v = mask[Math.floor(pt[1] * h) * w + Math.floor(pt[0] * w)];
+        if (!ok(v)) { bad++; lab = v; }
       }
-    } else run = 0;
-  }
-  return { d: Infinity, r: 0, feet: top1(feet), kerb };
-}
-function top1(map) { let k = -1, n = 0; for (const [key, v] of map) if (v > n) { n = v; k = key; } return k; }
-
-function sceneUpdate() {
-  const mid = scanCorridor(0.5), left = scanCorridor(0.2), right = scanCorridor(0.8);
-  S.scene = { mid, left, right, t: performance.now() };
-  sceneCues();
-}
-
-function sceneCues() {
-  const { mid, left, right } = S.scene;
-  if (mid.d == null) { say('Hold the phone upright, pointing forward.', { key: 'tilt', cooldown: 15000 }); return; }
-  if (mid.d < 4.5) {
-    const name = mid.cls >= 0 ? spoken(SEG.labels[mid.cls]) : 'obstacle';
-    // People and vehicles in the path are already announced by the object detector.
-    const dup = S.closest && S.closest.near > 0.3 && (S.closest.name === name || (VEHICLES.has(S.closest.cls) && ['car', 'van', 'bus', 'truck', 'bike', 'motorbike'].includes(name)));
-    if (!dup) {
-      const close = mid.d < 2.3;
-      const dist = close ? 'very close' : `about ${Math.round(mid.d)} metres`;
-      const better = x => x != null && (x === Infinity || x > mid.d + 1.5);
-      const hint = better(left.d) && (!better(right.d) || left.d >= right.d) ? ' More space on your left.'
-        : better(right.d) ? ' More space on your right.' : '';
-      const text = (name === 'steps' || name === 'step' || name === 'escalator') ? `${name} ahead, ${dist}.` : `${name} ahead, ${dist}.${hint}`;
-      say(text, { urgent: close, key: 'scene:' + name, cooldown: close ? 4000 : 7000 });
+      if (out) { if (!seen) continue; exit = true; break; } // too close to see yet / left the picture
+      if (!seen) { seen = true; start = d; free = d; }
+      if (bad) {
+        if (!run) { firstBad = d; cls = lab; }
+        if (++run >= 2) { blocked = true; break; }
+      } else { run = 0; free = d; }
     }
+    if (!seen) { rays.push({ k, t, free: null }); continue; }
+    if (blocked) free = firstBad <= start ? 0 : firstBad; // 0 = blocked right in front of you
+    rays.push({ k, t, free, cls, exit, start });
   }
-  if (S.mode !== 'crossing') {
-    if (mid.feet === SEG.road) say('You may be on the road.', { key: 'onroad', cooldown: 15000 });
-    else if (mid.kerb != null && mid.kerb < 5) say(`Kerb ahead. Road in about ${Math.round(mid.kerb)} metres.`, { key: 'kerb', cooldown: 10000 });
+  // Smooth over time: obstacles count straight away, "clear" has to persist.
+  // If you have turned since the last look, the rays point somewhere new: start afresh.
+  if (S.heading != null && G.heading != null && Math.abs(((S.heading - G.heading + 540) % 360) - 180) > 8) G.smooth = [];
+  G.heading = S.heading;
+  rays.forEach((r, i) => {
+    const prev = G.smooth[i];
+    if (r.free != null && prev != null && r.free > prev) r.free = prev * 0.6 + r.free * 0.4;
+    G.smooth[i] = r.free;
+  });
+  remember(rays);
+  return { rays, maxT: g.maxT };
+}
+
+function remember(rays) {
+  if (S.heading == null) return;
+  const now = performance.now();
+  for (const r of rays) {
+    if (r.free == null) continue;
+    MEM[Math.round(((S.heading + deg(r.t)) % 360 + 360) % 360 / 5) % 72] = { free: r.free, t: now };
   }
 }
+// Nearest remembered open direction outside the current view: degrees, negative = to your left.
+function openInMemory(maxT) {
+  if (S.heading == null) return null;
+  const now = performance.now(), open = b => { const m = MEM[(b + 72) % 72]; return m && now - m.t < MEM_MS && m.free >= GO_D; };
+  let best = null;
+  for (let b = 0; b < 72; b++) {
+    if (!open(b) || !(open(b - 1) || open(b + 1))) continue; // need a gap at least ~10° wide
+    const diff = ((b * 5 - S.heading + 540) % 360) - 180;
+    if (Math.abs(diff) <= deg(maxT) || Math.abs(diff) > 120) continue;
+    if (!best || Math.abs(diff) < Math.abs(best)) best = diff;
+  }
+  return best;
+}
+
+function navSide() {
+  const N = S.nav, step = N && N.steps[N.idx];
+  if (!step || !N.pos) return null;
+  const d = dist(N.pos, { lon: step.maneuver.location[0], lat: step.maneuver.location[1] });
+  const m = step.maneuver.modifier || '';
+  return d < 25 ? (m.includes('left') ? 'left' : m.includes('right') ? 'right' : null) : null;
+}
+
+function decide({ rays, maxT }) {
+  const mid = rays[RAYS];
+  if (mid.free == null) return { state: 'unknown' };
+  const f0 = mid.free;
+  let name = mid.cls >= 0 ? spoken(SEG.labels[mid.cls]) : 'obstacle';
+  // The object detector names people and vehicles more reliably.
+  if (S.closest && S.closest.near > 0.5) name = S.closest.name;
+  if (f0 >= GO_D) return { state: 'go', f0 };
+  // A kerb a couple of metres ahead is a reason to steer, not to stop.
+  const halt = f0 < STOP_D && !(name === 'kerb' && f0 > 0), side = r => (r.t < 0 ? 'left' : 'right'), pref = navSide();
+  const score = r => Math.abs(r.t) - (pref && side(r) === pref ? rad(6) : 0);
+  // 1. A clear direction within view: veer towards the one closest to straight ahead.
+  const clear = rays.filter(r => r.free != null && r.free >= GO_D).sort((a, b) => score(a) - score(b));
+  if (clear.length) return { state: 'veer', dir: side(clear[0]), big: Math.abs(clear[0].t) > rad(9), halt, name, f0 };
+  // 2. An opening seen a moment ago while sweeping the phone (needs the compass).
+  const mem = openInMemory(maxT);
+  if (mem != null) return { state: 'turn', dir: mem < 0 ? 'left' : 'right', mem: Math.abs(Math.round(mem / 5) * 5), halt, name, f0 };
+  // 3. Ground carries on off the edge of the picture: the path turns.
+  const edges = rays.filter(r => Math.abs(r.k) >= RAYS - 1 && r.exit && r.free >= 2.5).sort((a, b) => b.free - a.free || score(a) - score(b));
+  if (edges.length) return { state: 'turn', dir: side(edges[0]), halt, name, f0 };
+  return { state: halt ? 'stop' : 'slow', name, f0 };
+}
+
+function guideText(d) {
+  const N = cap(d.name || 'obstacle');
+  switch (d.state) {
+    case 'go': return 'Go straight.';
+    case 'veer': return d.halt ? `Stop. ${N} ahead. Then ${d.big ? 'go' : 'bear'} ${d.dir}.` : `${N} ahead. ${d.big ? 'Go' : 'Bear'} ${d.dir}.`;
+    case 'turn': return `${d.halt ? 'Stop. ' : ''}${N} ahead. ${d.mem ? 'Way open to your' : 'Path turns'} ${d.dir}. Turn ${d.dir} slowly.`;
+    case 'slow': return `${N} in ${Math.round(d.f0)} metres. Slow down.`;
+    case 'stop': return `Stop. ${N} ahead. Sweep the phone slowly left and right to find a way.`;
+    default: return 'Point the phone straight ahead.';
+  }
+}
+const GUIDE_SIGN = {
+  go: ['↑', 'Go straight', 'go'], veer: ['', '', 'veer'], turn: ['', '', 'veer'], slow: ['!', 'Slow down', 'slow'],
+  stop: ['■', 'Stop', 'stop'], unknown: ['?', 'Point ahead', 'unknown'],
+};
+function showGuide(d) {
+  const el = $('#guide');
+  let [icon, word, cls] = GUIDE_SIGN[d.state];
+  if (d.state === 'veer') { icon = d.dir === 'left' ? '↖' : '↗'; word = `${d.big ? 'Go' : 'Bear'} ${d.dir}`; }
+  if (d.state === 'turn') { icon = d.dir === 'left' ? '←' : '→'; word = `Turn ${d.dir}`; }
+  if (d.halt) { cls = 'stop'; word = 'Stop, then ' + word.toLowerCase(); }
+  el.className = 'guide ' + cls;
+  el.textContent = `${icon} ${word}`;
+}
+const BUZZ = { go: [40], left: [90], right: [90, 80, 90], turn: [200, 100, 200], stop: [500], slow: [60, 60, 60] };
+
+function guide() {
+  const fan = castRays(), d = decide(fan), now = performance.now();
+  G.rays = fan.rays; G.at = now;
+  const key = d.state + (d.dir || '') + (d.halt ? '!' : '');
+  if (key === G.cand) G.count++; else { G.cand = key; G.count = 1; }
+  const urgent = d.state === 'stop' || d.halt;
+  if (key !== G.key && G.count >= (urgent ? 2 : 3)) {       // a new instruction
+    G.key = key; G.dcs = d;
+    showGuide(d);
+    speakGuide(d, true);
+  } else if (key === G.key) {                                // same instruction: refresh, repeat now and then
+    G.dcs = d;
+    const every = urgent ? 3000 : { veer: 4000, turn: 4000, slow: 5000, unknown: 12000 }[d.state];
+    if (every && now - G.said > every) speakGuide(d, false);
+  }
+  if (S.mode !== 'crossing' && G.feet === SEG.road) say('You may be on the road.', { key: 'onroad', cooldown: 15000 });
+}
+function speakGuide(d, changed) {
+  if (S.mode === 'bus' && d.state !== 'stop' && !d.halt) return; // waiting at a stop: only warn
+  G.said = performance.now();
+  const buzz = d.halt || d.state === 'stop' ? BUZZ.stop : d.dir ? (d.state === 'turn' ? BUZZ.turn : BUZZ[d.dir]) : BUZZ[d.state];
+  say(guideText(d), { urgent: changed || d.state === 'stop' || d.halt, key: 'guide', cooldown: 0, buzz });
+}
+function resetGuide() {
+  Object.assign(G, { key: '', cand: '', count: 0, said: 0, at: 0, dcs: null, rays: null, smooth: [] });
+  MEM.fill(null);
+  const el = $('#guide'); el.className = 'guide'; el.textContent = '';
+}
+
+function top1(map) { let k = -1, n = 0; for (const [key, v] of map) if (v > n) { n = v; k = key; } return k; }
 
 // ---------- Output: speech, beeps, log ----------
 function show(text) {
@@ -207,7 +325,7 @@ function show(text) {
 
 // Speak a cue. Each key has a cooldown so the same thing is not repeated constantly.
 // Urgent cues interrupt whatever is being said; normal cues are dropped if speech is busy.
-function say(text, { urgent = false, key = text, cooldown = 5000 } = {}) {
+function say(text, { urgent = false, key = text, cooldown = 5000, buzz = null } = {}) {
   const now = performance.now();
   if (S.spoken[key] && now - S.spoken[key] < cooldown) return false;
   const synth = window.speechSynthesis;
@@ -215,7 +333,7 @@ function say(text, { urgent = false, key = text, cooldown = 5000 } = {}) {
   S.spoken[key] = now;
   text = cap(text);
   show(text);
-  if (navigator.vibrate) navigator.vibrate(urgent ? [120, 60, 120] : 40);
+  if (navigator.vibrate) navigator.vibrate(buzz || (urgent ? [120, 60, 120] : 40));
   if (!S.voice || !synth) return true;
   if (urgent) synth.cancel();
   const u = new SpeechSynthesisUtterance(text);
@@ -245,15 +363,23 @@ const Beep = {
   chime() { [660, 880, 1100].forEach((f, i) => setTimeout(() => this.tone(f, 0.15, 0, 0.3), i * 160)); },
 };
 
-// Beeps get faster and higher as the nearest obstacle in your path gets closer,
-// and are panned left/right to where it is.
+// Sound guidance (best with headphones):
+//   go: a soft tick every 1.4 s (all is well)      veer / turn: tones in the ear of the side to go to
+//   slow: steady mid beeps                          stop: fast high beeps
 function beepTick() {
   if (!S.running) return;
-  const c = S.beep;
   let wait = 400;
-  if (c && S.beeps) {
-    Beep.tone(400 + 700 * c.near, 0.07, (c.cx - 0.5) * 2);
-    wait = 1100 - 900 * c.near;
+  const d = G.dcs && performance.now() - G.at < 1500 ? G.dcs : null;
+  const pan = d && d.dir === 'left' ? -1 : d && d.dir === 'right' ? 1 : 0;
+  if (S.beeps && d && !(S.mode === 'bus' && d.state !== 'stop' && !d.halt)) {
+    if (d.state === 'stop' || d.halt) { Beep.tone(1000, 0.06, pan, 0.28); wait = 260; }
+    else if (d.state === 'go') { Beep.tone(330, 0.05, 0, 0.07); wait = 1400; }
+    else if (d.state === 'veer') { Beep.tone(660, 0.07, pan, 0.22); wait = d.big ? 380 : 650; }
+    else if (d.state === 'turn') { Beep.tone(520, 0.06, pan, 0.22); setTimeout(() => Beep.tone(520, 0.06, pan, 0.22), 130); wait = 800; }
+    else if (d.state === 'slow') { Beep.tone(800, 0.07, 0, 0.2); wait = 500; }
+  } else if (S.beeps && SEG.failed && S.closest) { // fallback without ground analysis
+    Beep.tone(400 + 700 * S.closest.near, 0.07, (S.closest.cx - 0.5) * 2);
+    wait = 1100 - 900 * S.closest.near;
   }
   clearTimeout(S.beepTimer);
   S.beepTimer = setTimeout(beepTick, wait);
@@ -285,7 +411,7 @@ async function start() {
     initSeg();
     await keepAwake();
     S.running = true;
-    startBtn.textContent = 'Stop';
+    startBtn.textContent = 'Turn guide off';
     startBtn.classList.add('on');
     say(`Guide on. ${modeLabel()} mode.`, { urgent: true, cooldown: 0 });
     loop();
@@ -303,14 +429,15 @@ async function start() {
 
 function stop() {
   S.running = false;
-  S.closest = null; S.beep = null; S.scene = null;
+  S.closest = null;
+  resetGuide();
   if (S.stream) S.stream.getTracks().forEach(t => t.stop());
   S.stream = null;
   video.srcObject = null;
   S.wake?.release?.().catch(() => {});
   S.wake = null;
   octx.clearRect(0, 0, overlay.width, overlay.height);
-  startBtn.textContent = 'Start';
+  startBtn.textContent = 'Start guide';
   startBtn.classList.remove('on');
 }
 
@@ -365,17 +492,6 @@ function analyse(preds, W, H) {
   return out;
 }
 
-// How close is the nearest thing in your path (0..1), and where (for left/right beeps)?
-function closeness() {
-  let best = S.closest ? { near: S.closest.near, cx: S.closest.cx } : null;
-  const sc = S.scene && performance.now() - S.scene.t < 1500 ? S.scene.mid : null;
-  if (sc && sc.d != null && sc.d < 5) {
-    const near = sc.d === 0 ? 1 : Math.max(0, Math.min(1, 1 - (sc.d - 1) / 6));
-    if (!best || near > best.near) best = { near, cx: 0.5 };
-  }
-  return best && best.near > 0.3 ? best : null;
-}
-
 function where(o) { return o.side === 'ahead' ? 'ahead' : `on your ${o.side}`; }
 
 function process(preds) {
@@ -386,7 +502,6 @@ function process(preds) {
 
   const inPath = objs.filter(o => o.inPath && o.near > 0.3 && !(S.mode === 'bus' && o.cls === 'bus')).sort((a, b) => b.near - a.near);
   S.closest = inPath[0] || null;
-  S.beep = closeness();
 
   obstacleCues(objs, inPath);
   lightCue(objs);
@@ -397,6 +512,15 @@ function process(preds) {
 
 function obstacleCues(objs, inPath) {
   const now = performance.now();
+  if (G.dcs && now - G.at < 1500) {
+    // Guidance handles the path. Only warn about vehicles and bikes close beside you.
+    if (S.mode === 'walk') for (const o of objs) {
+      if (o.inPath || !VEHICLES.has(o.cls) || o.near < 0.5) continue;
+      say(`${o.name} ${where(o)}`, { key: `side:${o.cls}:${o.side}`, cooldown: 9000 });
+    }
+    return;
+  }
+  // Fallback when ground analysis is not available: announce recognised things.
   const top = inPath[0];
   if (top) {
     if (top.near > 0.78) { // closer than about 2.3 m
@@ -407,18 +531,6 @@ function obstacleCues(objs, inPath) {
       const dist = top.metres ? `, about ${top.metres} metres` : '';
       say(`${top.name} ${where(top)}${dist}`, { key: `path:${top.cls}:${top.side}`, cooldown: 6000 });
     }
-  }
-  // Path clear: only when the ground analysis positively sees walkable ground at least 5 m ahead,
-  // nothing recognised is in the way, it was blocked before, and it has stayed clear for 2 s.
-  // Not recognising anything is never treated as clear.
-  const sc = S.scene && now - S.scene.t < 1500 ? S.scene.mid : null;
-  const blocked = inPath.some(o => o.near > 0.35) || (sc && sc.d != null && sc.d < 5);
-  const sure = sc && sc.d != null && sc.d >= 5;
-  if (blocked) { S.pathBlocked = true; S.clearSince = 0; }
-  else if (!sure) S.clearSince = 0;
-  else if (S.pathBlocked) {
-    if (!S.clearSince) S.clearSince = now;
-    else if (now - S.clearSince > 2000) { S.pathBlocked = false; say('Path clear', { key: 'clear', cooldown: 6000 }); }
   }
   // Moving things beside you (people, bikes, cars) that are close, outside crossing mode.
   if (S.mode !== 'crossing') {
@@ -580,7 +692,7 @@ async function readBusSign(box) {
 }
 
 async function readText() {
-  if (!S.running) return say('Tap Start first.', { urgent: true, cooldown: 0 });
+  if (!S.running) return say('Tap Start guide first.', { urgent: true, cooldown: 0 });
   say('Reading', { urgent: true, cooldown: 0 });
   for (let i = 0; S.ocrBusy && i < 100; i++) await new Promise(r => setTimeout(r, 100));
   S.ocrBusy = true;
@@ -602,7 +714,7 @@ async function readText() {
 
 // ---------- "What's ahead?" ----------
 function describe() {
-  if (!S.running) return say('Tap Start first.', { urgent: true, cooldown: 0 });
+  if (!S.running) return say('Tap Start guide first.', { urgent: true, cooldown: 0 });
   const groups = new Map();
   for (const o of S.objs) {
     if (o.cls === 'traffic light') continue;
@@ -619,15 +731,14 @@ function describe() {
   if (S.light.state) parts.push(`traffic light ${S.light.state}`);
   if (S.zebra.side) parts.push(`crossing stripes ${S.zebra.side === 'ahead' ? 'ahead' : 'to your ' + S.zebra.side}`);
   const lead = [];
-  const sc = S.scene && performance.now() - S.scene.t < 2000 ? S.scene : null;
-  if (sc && sc.mid.d == null) lead.push('I cannot see the ground. Hold the phone upright, pointing forward.');
-  else if (sc) {
-    const m = sc.mid, fmt = d => d == null ? 'unknown' : d === Infinity ? 'clear' : d === 0 ? 'blocked right in front' : `about ${Math.round(d)} metres`;
-    const name = m.cls >= 0 ? spoken(SEG.labels[m.cls]) : '';
-    lead.push(m.d === Infinity ? 'Straight ahead: walkable ground as far as I can see.'
-      : `Straight ahead: ${name || 'something'} ${m.d === 0 ? 'right in front of you' : 'in ' + fmt(m.d)}.`);
-    lead.push(`Left: ${fmt(sc.left.d)}. Right: ${fmt(sc.right.d)}.`);
-    if (m.feet >= 0 && SEG.walk[m.feet]) lead.push(`You are on ${SEG.labels[m.feet]}.`);
+  const d = G.dcs && performance.now() - G.at < 2000 ? G.dcs : null;
+  if (d && d.state === 'unknown') lead.push('I cannot see the ground. Hold the phone upright, pointing forward.');
+  else if (d) {
+    const f = G.rays[RAYS].free;
+    lead.push(f >= GO_D ? `Straight ahead is clear for at least ${Math.floor(f)} metres.`
+      : `Straight ahead: ${d.name} ${f === 0 ? 'right in front of you' : 'in about ' + Math.round(f) + ' metres'}.`);
+    if (d.state !== 'go') lead.push(guideText(d).replace(/^Stop\. .*? ahead\. (Then )?/, '').replace(/^.*? ahead\. /, '').replace(/^./, c => c.toUpperCase()));
+    if (G.feet >= 0 && SEG.walk[G.feet]) lead.push(`You are on ${SEG.labels[G.feet]}.`);
   } else if (SEG.failed) lead.push('Ground analysis is not working, so walls and poles are not detected.');
   else lead.push('Ground analysis is still loading.');
   say(lead.join(' ') + (parts.length ? ' I also see ' + parts.join('; ') + '.' : ''), { urgent: true, cooldown: 0 });
@@ -662,31 +773,22 @@ function draw(objs, W, H) {
   }
 }
 
-// Walkable ground tinted green; your corridor drawn up to where it is blocked (red line).
+// Walkable ground tinted green; each guidance line drawn as far as it stays clear
+// (green = clear for GO_D metres, yellow = shorter, red = blocked very close).
 function drawScene(W, H) {
-  const sc = S.scene;
-  if (!sc || !SEG.mask || performance.now() - sc.t > 1500) return;
-  const { mask, w, h, walk } = SEG, cw = W / w, ch = H / h;
-  octx.fillStyle = 'rgba(61,220,132,.28)';
+  if (!G.rays || !SEG.mask || performance.now() - G.at > 1500) return;
+  const { mask, w, h, walk } = SEG, cw = W / w, ch = H / h, g = geom();
+  octx.fillStyle = 'rgba(61,220,132,.25)';
   for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) if (walk[mask[r * w + c]]) octx.fillRect(c * cw, r * ch, cw + 0.5, ch + 0.5);
-  const { tv, th } = cam(W, H), m = sc.mid, stop = m.d == null ? h : m.r ?? 0;
-  octx.fillStyle = 'rgba(255,212,0,.35)';
-  for (let r = h - 1; r >= stop; r--) {
-    const d = groundDist((r + 0.5) / h, tv);
-    if (d === Infinity) break;
-    const hw = HALF_WIDTH / (d * th) / 2;
-    octx.fillRect((0.5 - hw) * W, r * ch, 2 * hw * W, ch + 0.5);
-  }
-  if (m.d != null && m.d !== Infinity) {
-    const y = stop * ch;
-    octx.strokeStyle = '#ff4d4d';
-    octx.beginPath(); octx.moveTo(W * 0.2, y); octx.lineTo(W * 0.8, y); octx.stroke();
-    const label = `${m.cls >= 0 ? spoken(SEG.labels[m.cls]) : 'obstacle'} ${m.d === 0 ? 'here' : '~' + Math.round(m.d) + 'm'}`;
-    octx.fillStyle = '#ff4d4d';
-    const tw = octx.measureText(label).width + 12, lh = W / 22;
-    octx.fillRect(W / 2 - tw / 2, Math.max(0, y - lh), tw, lh);
-    octx.fillStyle = '#000';
-    octx.fillText(label, W / 2 - tw / 2 + 6, Math.max(lh * 0.8, y - lh * 0.2));
+  for (const r of G.rays) {
+    if (r.free == null) continue;
+    const a = projectF(r.start * Math.sin(r.t), r.start * Math.cos(r.t), g);
+    const e = Math.max(r.start, r.free);
+    const b = projectF(e * Math.sin(r.t), e * Math.cos(r.t), g) || a;
+    if (!a) continue;
+    octx.strokeStyle = r.free >= GO_D ? '#3ddc84' : r.free >= STOP_D ? '#ffd400' : '#ff4d4d';
+    octx.lineWidth = r.k === 0 ? Math.max(6, W / 90) : Math.max(3, W / 220);
+    octx.beginPath(); octx.moveTo(a[0] * W, a[1] * H); octx.lineTo(b[0] * W, b[1] * H); octx.stroke();
   }
 }
 
@@ -910,5 +1012,5 @@ optRate.addEventListener('change', () => { S.rate = +optRate.value; saveSettings
 setMode(S.mode, false);
 
 // Expose a few internals for automated tests only.
-window.__sg = { S, SEG, analyse, lightColour, instruction, dist, bearing, scanCorridor };
+window.__sg = { S, SEG, G, analyse, lightColour, instruction, dist, bearing, castRays, decide, guide, guideText, resetGuide };
 }
