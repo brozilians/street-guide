@@ -1,0 +1,85 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Street Guide</title>
+<meta name="description" content="Prototype walking aid for blind and low-vision people: the phone camera spots people, vehicles, crossing lights and buses and speaks short cues.">
+<meta name="theme-color" content="#000000">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="Street Guide">
+<link rel="apple-touch-icon" href="icon-180.png">
+<link rel="manifest" href="manifest.json">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header>
+  <h1>Street Guide</h1>
+  <span class="tag">Prototype</span>
+</header>
+
+<main>
+  <section id="view" aria-hidden="true">
+    <video id="cam" playsinline muted autoplay></video>
+    <canvas id="overlay"></canvas>
+  </section>
+
+  <p id="status" class="status">Tap Start. Hold the phone at chest height, camera facing forward.</p>
+
+  <button id="start" class="big">Start</button>
+
+  <div class="modes" role="radiogroup" aria-label="Mode">
+    <button role="radio" aria-checked="true" data-mode="walk">Walk</button>
+    <button role="radio" aria-checked="false" data-mode="crossing">Crossing</button>
+    <button role="radio" aria-checked="false" data-mode="bus">Bus</button>
+  </div>
+
+  <section id="busPanel" class="panel" hidden>
+    <label for="busRoute">My bus number</label>
+    <input id="busRoute" inputmode="text" autocomplete="off" placeholder="For example 42 or N7">
+    <p class="hint">When a bus is close, I read its sign and tell you if it is yours.</p>
+  </section>
+
+  <div class="row">
+    <button id="describe">What's ahead?</button>
+    <button id="read">Read text</button>
+  </div>
+
+  <details id="navPanel" class="panel">
+    <summary>Walk to a place</summary>
+    <form id="navForm">
+      <label for="dest">Destination</label>
+      <input id="dest" autocomplete="off" placeholder="Address or place name">
+      <button type="submit">Find</button>
+    </form>
+    <ul id="results"></ul>
+    <div id="routeBox" hidden>
+      <p id="routeInfo"></p>
+      <div class="row">
+        <button id="whichWay">Which way?</button>
+        <button id="repeat">Repeat</button>
+        <button id="endRoute">End route</button>
+      </div>
+    </div>
+  </details>
+
+  <details class="panel">
+    <summary>Settings</summary>
+    <label class="check"><input type="checkbox" id="optVoice" checked> Spoken cues</label>
+    <label class="check"><input type="checkbox" id="optBeeps" checked> Proximity beeps (use headphones, beeps come from the side of the obstacle)</label>
+    <label for="optRate">Speech speed</label>
+    <input type="range" id="optRate" min="0.7" max="1.8" step="0.1" value="1.1">
+  </details>
+
+  <p class="warn"><strong>Use with your cane or guide dog.</strong> This prototype recognises people, vehicles, bikes, crossing lights, buses and some street objects. It cannot reliably see holes, kerbs, steps or poles, and it must never be the only thing you rely on to decide when to cross.</p>
+
+  <h2>Recent cues</h2>
+  <ol id="log" reversed></ol>
+</main>
+
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
