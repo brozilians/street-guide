@@ -68,11 +68,13 @@
     <summary>Settings</summary>
     <label class="check"><input type="checkbox" id="optVoice" checked> Spoken cues</label>
     <label class="check"><input type="checkbox" id="optBeeps" checked> Proximity beeps (use headphones, beeps come from the side of the obstacle)</label>
+    <label for="optHeight">Your height in centimetres (used to judge distances)</label>
+    <input id="optHeight" type="number" inputmode="numeric" min="100" max="220" step="1" value="170">
     <label for="optRate">Speech speed</label>
     <input type="range" id="optRate" min="0.7" max="1.8" step="0.1" value="1.1">
   </details>
 
-  <p class="warn"><strong>Use with your cane or guide dog.</strong> This prototype recognises people, vehicles, bikes, crossing lights, buses and some street objects. It cannot reliably see holes, kerbs, steps or poles, and it must never be the only thing you rely on to decide when to cross.</p>
+  <p class="warn"><strong>Use with your cane or guide dog.</strong> This prototype finds where walkable ground ends (walls, doors, poles, fences, steps, kerbs) and recognises people, vehicles, crossing lights and buses. It cannot see holes or drops, it makes mistakes, and it must never be the only thing you rely on to decide when to cross.</p>
 
   <h2>Recent cues</h2>
   <ol id="log" reversed></ol>

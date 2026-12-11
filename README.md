@@ -3,21 +3,23 @@
 A walking aid for blind and low-vision people that runs in the phone's web browser. The rear camera
 recognises what is ahead and the app speaks short cues and plays beeps that come from the side of the obstacle.
 
-**It supports a cane or guide dog and does not replace them.** It cannot reliably see holes, kerbs,
-steps or poles, and it must never be the only thing used to decide when to cross a road.
+**It supports a cane or guide dog and does not replace them.** It cannot see holes or drops, it makes
+mistakes, and it must never be the only thing used to decide when to cross a road.
+
+Works on **iPhone (Safari)** and **Android (Chrome)** from the same link. On Android the cues also vibrate.
 
 ## What it does
 
 | Mode / feature | What you hear |
 |---|---|
-| **Walk** | "Person ahead, about 3 metres", "Stop. Car right in front", "Bike on your left", "Path clear". Beeps speed up as the nearest obstacle in your path gets closer. |
+| **Walk** | "Wall ahead, about 3 metres. More space on your right.", "Door ahead, very close", "Pole ahead", "Steps ahead", "Kerb ahead. Road in about 4 metres.", "Person ahead, about 3 metres", "Bike on your left", "Path clear". Beeps speed up as the nearest obstacle in your path gets closer. |
 | **Crossing** | "Signal red. Wait." / "Signal green. Listen for traffic before crossing." and "Crossing stripes to your left. Turn slightly left." (experimental) |
 | **Bus** | Type your bus number. "Bus ahead. Checking the number." then "Your bus, 42, is here." (with a chime) or "Bus 17. Not yours." |
 | **What's ahead?** | One summary of everything it sees right now. |
 | **Read text** | Reads signs, timetables and so on aloud. |
 | **Walk to a place** | Search a destination, then spoken turn-by-turn walking directions, "Which way?" using the compass, and re-routing if you go off course. |
 
-## How to try it on an iPhone (no App Store, no Mac, no Xcode)
+## How to try it (no App Store, no Mac, no Xcode)
 
 The camera only works on pages served over **https**, so the folder needs to be hosted.
 The simplest free option is GitHub Pages:
@@ -25,8 +27,9 @@ The simplest free option is GitHub Pages:
 1. Put these files in a public GitHub repository.
 2. On GitHub, open the repository's **Settings → Pages**, choose **Deploy from a branch**, branch `main`, folder `/ (root)`, and save.
 3. After a minute the site is at `https://<your-username>.github.io/<repository-name>/`.
-4. Open that link in **Safari** on the iPhone, tap **Start**, and allow the camera.
-5. Optional: tap **Share → Add to Home Screen** so it opens full screen like an app.
+4. Open that link in **Safari** on an iPhone or **Chrome** on Android, tap **Start**, and allow the camera
+   (on iPhone also allow "motion and orientation": it keeps distances right when the phone tilts).
+5. Optional: **Share → Add to Home Screen** (iPhone) or **⋮ → Add to Home screen** (Android) so it opens full screen like an app.
 
 Tips for testing:
 - Hold the phone **upright** at chest height, camera facing forward. Distances assume this.
@@ -35,12 +38,25 @@ Tips for testing:
 - Turn off the silent switch if you hear nothing.
 - "Walk to a place" asks for location and, on iPhone, motion/compass access. Allow both.
 - If VoiceOver is on, it may talk over the app's voice. Try lowering the VoiceOver volume, or turn VoiceOver off for testing.
-- First start downloads about 6 MB of recognition model, and the first text reading about 5 MB more.
+- Set your height in Settings: distances are worked out from how high the phone is.
+- First start downloads about 11 MB of models, and the first text reading about 5 MB more.
 
 ## How it works
 
-- **Object recognition:** TensorFlow.js running the COCO-SSD (MobileNet v2) model on the phone. Video frames are not sent anywhere.
-- **Distance:** for people, from their height in the picture; for other things, from where they touch the ground in the picture. This is a rough estimate (about ±30%).
+Everything runs on the phone; video frames are not sent anywhere.
+
+- **Where walkable ground ends (main obstacle detection):** a scene-segmentation model (SegFormer-B0 trained on
+  ADE20K, 4 MB, run with ONNX Runtime Web in a background worker) labels every part of the picture: floor,
+  sidewalk, road, grass, wall, door, glass, pole, fence, railing, steps, car, person, tree, water and ~140 more.
+  The app then walks up an 80 cm-wide corridor from your feet, drawn with the correct perspective, until the
+  ground stops being walkable. That gives "what is blocking me and how far", works for things the object
+  detector has never heard of, and gives kerb and "on the road" warnings. Side corridors give "more space on
+  your left/right". "Path clear" is only said when walkable ground is positively seen at least 5 m ahead.
+- **Object recognition:** TensorFlow.js running COCO-SSD (MobileNet v2) for people, vehicles, bikes, dogs,
+  traffic lights and buses, so they get proper names, side warnings, light colours and bus numbers.
+- **Distance:** from where things meet the ground, using the camera's field of view, your height and the
+  phone's tilt sensor; for people, also from their height in the picture. Expect about ±30%. The phone can't
+  see the ground closer than about 2 m when held upright, so anything closer is reported as "very close".
 - **Crossing light:** colour of the lit pixels inside a detected traffic light. It cannot tell a pedestrian signal from a car signal, and does not yet recognise the white "walking person" used in some countries.
 - **Crossing stripes:** a brightness-stripe pattern in the lower half of the picture. Experimental, so expect false alarms from stairs, railings and shadows.
 - **Bus number and text reading:** Tesseract.js text recognition, done on the phone.
@@ -50,17 +66,20 @@ Tips for testing:
 
 | Limit in this web prototype | Fix in a native iPhone app |
 |---|---|
-| No reliable holes, kerbs, steps or poles | LiDAR depth sensor (iPhone Pro) measures the ground directly |
+| No holes or drops; kerbs and steps only when they look different from the ground | LiDAR depth sensor (iPhone Pro) measures the ground's shape directly |
+| Glass doors and shiny floors confuse the ground analysis | LiDAR, plus a model trained on street footage |
 | Distance is a rough estimate | LiDAR gives real distance to within a few centimetres |
 | No vibration on iPhone (Safari doesn't allow it) | Core Haptics |
 | GPS only accurate to 5–15 m | Camera-based positioning (Apple location anchors / Google Geospatial API), about 1 m |
 | Bus number read only from the camera | Live transit feeds (GTFS-Realtime) to know which bus is arriving before it appears |
 | Stops when the screen locks | Can keep running with the screen dimmed |
-| 80 everyday object types | A model trained for street hazards: poles, bollards, bins, scaffolding, open drains |
+| General-purpose models | Models trained on footage from a chest-height phone on real pavements |
 
 ## Files
 
 - `index.html`: page and controls
 - `style.css`: high-contrast, large-target styling
-- `app.js`: camera, recognition, cues, crossing, bus, text reading, navigation
+- `app.js`: camera, recognition, ground corridor, cues, crossing, bus, text reading, navigation
+- `seg-worker.js`: runs the ground-segmentation model in the background
+- `models/segformer/`: the segmentation model ([Xenova/segformer-b0-finetuned-ade-512-512](https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512), from NVIDIA's SegFormer; check its licence before any commercial use)
 - `manifest.json`, `icon-*.png`: "Add to Home Screen" support

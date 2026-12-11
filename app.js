@@ -17,16 +17,17 @@ const S = {
   light: { state: null, cand: null, count: 0 },
   zebra: { side: null, cand: null, count: 0 },
   ocrBusy: false, lastOcr: 0, closest: null, nav: null, heading: null,
+  height: 170, pitch: 0, scene: null, beep: null,
 };
 
 // Settings remembered on this phone
 try {
   const saved = JSON.parse(localStorage.getItem('sg-settings') || '{}');
-  Object.assign(S, pick(saved, ['voice', 'beeps', 'rate', 'busRoute', 'mode']));
+  Object.assign(S, pick(saved, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height']));
 } catch {}
 function pick(o, keys) { const r = {}; for (const k of keys) if (k in o) r[k] = o[k]; return r; }
 function saveSettings() {
-  try { localStorage.setItem('sg-settings', JSON.stringify(pick(S, ['voice', 'beeps', 'rate', 'busRoute', 'mode']))); } catch {}
+  try { localStorage.setItem('sg-settings', JSON.stringify(pick(S, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height']))); } catch {}
 }
 
 // COCO classes we care about, with spoken names. Others are ignored.
@@ -43,6 +44,157 @@ const MOVERS = new Set(['person', 'car', 'bus', 'truck', 'motorcycle', 'bicycle'
 
 const R = 6371000, rad = d => d * Math.PI / 180, deg = r => r * 180 / Math.PI;
 const cap = t => t.charAt(0).toUpperCase() + t.slice(1);
+
+// ---------- Camera geometry ----------
+// A phone's main camera sees about 67° across the long side of the picture.
+const LONG_TAN = Math.tan(rad(33.5));
+// tan of half the field of view: vertical (tv) and horizontal (th)
+function cam(W, H) { return H >= W ? { tv: LONG_TAN, th: LONG_TAN * W / H } : { tv: LONG_TAN * H / W, th: LONG_TAN }; }
+const camHeight = () => (S.height || 170) / 100 * 0.76; // phone held at chest height
+// Distance along the ground to what is seen at picture row y (0 = top, 1 = bottom).
+// Uses the phone's tilt sensor when available. Infinity = at or above the horizon.
+function groundDist(y, tv) {
+  const a = Math.atan((y - 0.5) * 2 * tv) + rad(S.pitch);
+  return a <= rad(1.5) ? Infinity : camHeight() / Math.tan(a);
+}
+
+// ---------- Scene segmentation: where does walkable ground end? ----------
+// The object detector only knows ~80 things (people, cars, benches...). Walls, doors, poles,
+// fences, steps and kerbs are invisible to it. So a second model labels every part of the picture,
+// and we walk up a corridor as wide as you from your feet until the ground stops being walkable.
+const WALK_NAMES = ['floor', 'road', 'grass', 'sidewalk', 'earth', 'rug', 'field', 'sand', 'path', 'runway', 'dirt track', 'land'];
+const SPOKEN = {
+  wall: 'wall', building: 'wall', house: 'wall', skyscraper: 'wall', hovel: 'wall', tower: 'wall',
+  fence: 'fence', railing: 'railing', bannister: 'railing', pole: 'pole', streetlight: 'pole',
+  'traffic light': 'pole', signboard: 'sign', column: 'pillar', base: 'post', door: 'door', 'screen door': 'door',
+  windowpane: 'glass', mirror: 'glass', stairs: 'steps', stairway: 'steps', step: 'step', escalator: 'escalator',
+  car: 'car', van: 'van', bus: 'bus', truck: 'truck', bicycle: 'bike', minibike: 'motorbike', person: 'person',
+  tree: 'tree', palm: 'tree', plant: 'plants', flower: 'plants', pot: 'plant pot', ashcan: 'bin', bench: 'bench',
+  water: 'water', river: 'water', sea: 'water', lake: 'water', 'swimming pool': 'water', fountain: 'fountain',
+  box: 'box', barrel: 'barrel', counter: 'counter', 'kitchen island': 'counter', table: 'table', desk: 'desk',
+  'coffee table': 'table', chair: 'chair', 'swivel chair': 'chair', armchair: 'chair', seat: 'seat', stool: 'stool',
+  sofa: 'sofa', bed: 'bed', cabinet: 'cabinet', shelf: 'shelf', wardrobe: 'wardrobe', curtain: 'curtain',
+  awning: 'awning', booth: 'booth', bag: 'bag', animal: 'animal', rock: 'rock', sculpture: 'statue',
+  'arcade machine': 'machine', 'bulletin board': 'board', canopy: 'canopy', tent: 'tent',
+};
+const spoken = label => SPOKEN[label] || 'obstacle';
+const SEG = { worker: null, ready: false, busy: false, failed: false, labels: [], walk: null, road: -1,
+  mask: null, w: 0, h: 0, frameW: 0, frameH: 0, ms: 0 };
+const segCanvas = document.createElement('canvas');
+segCanvas.width = 256; segCanvas.height = 320;
+const sctx = segCanvas.getContext('2d', { willReadFrequently: true });
+
+async function initSeg() {
+  if (SEG.worker || SEG.failed) return;
+  try {
+    const cfg = await (await fetch('models/segformer/config.json')).json();
+    SEG.labels = Object.keys(cfg.id2label).sort((a, b) => a - b).map(k => cfg.id2label[k].trim());
+    SEG.walk = new Uint8Array(SEG.labels.length);
+    for (const n of WALK_NAMES) { const i = SEG.labels.indexOf(n); if (i >= 0) SEG.walk[i] = 1; }
+    SEG.road = SEG.labels.indexOf('road');
+    const w = new Worker('seg-worker.js');
+    SEG.worker = w;
+    w.onmessage = e => {
+      const m = e.data;
+      if (m.type === 'ready') SEG.ready = true;
+      else if (m.type === 'mask') {
+        Object.assign(SEG, { busy: false, mask: m.mask, w: m.w, h: m.h, ms: m.ms });
+        if (S.running) sceneUpdate();
+      } else if (m.type === 'error') {
+        console.error('segmentation:', m.message);
+        SEG.busy = false;
+        if (!SEG.ready) segFailed();
+      }
+    };
+    w.onerror = e => { console.error(e); segFailed(); };
+    w.postMessage({ type: 'init', url: new URL('models/segformer/model_quantized.onnx', location.href).href });
+  } catch (e) { console.error(e); segFailed(); }
+}
+function segFailed() {
+  if (SEG.failed) return;
+  SEG.failed = true; SEG.ready = false;
+  say('Ground analysis could not load, so walls and poles will not be detected. Check your internet connection and restart.', { urgent: true, cooldown: 0 });
+}
+
+function pumpSeg() {
+  if (!SEG.ready || SEG.busy || video.readyState < 2) return;
+  SEG.busy = true;
+  SEG.frameW = video.videoWidth; SEG.frameH = video.videoHeight;
+  sctx.drawImage(video, 0, 0, 256, 320);
+  const img = sctx.getImageData(0, 0, 256, 320);
+  SEG.worker.postMessage({ type: 'run', data: img.data, width: 256, height: 320 }, [img.data.buffer]);
+}
+
+const HALF_WIDTH = 0.4; // metres either side of your centre line (shoulders plus a margin)
+// Walk up a corridor centred at picture position cx. Returns the distance to the first thing that
+// is not walkable ground (0 = right in front of you, Infinity = clear to the horizon,
+// null = can't see the ground) and what it is.
+function scanCorridor(cx) {
+  const { mask, w, h, walk } = SEG;
+  const { tv, th } = cam(SEG.frameW, SEG.frameH);
+  if (groundDist((h - 0.5) / h, tv) === Infinity) return { d: null }; // camera pointing up
+  let run = 0, roadRun = 0, kerb = null;
+  const feet = new Map();
+  for (let r = h - 1; r >= 0; r--) {
+    const d = groundDist((r + 0.5) / h, tv);
+    if (d === Infinity) return { d: Infinity, r, feet: top1(feet), kerb };
+    const hw = HALF_WIDTH / (d * th) / 2;
+    const a = Math.max(0, Math.floor((cx - hw) * w)), b = Math.min(w, Math.ceil((cx + hw) * w));
+    if (b <= a) continue;
+    let bad = 0, road = 0;
+    for (let c = a; c < b; c++) {
+      const v = mask[r * w + c];
+      if (!walk[v]) bad++;
+      if (v === SEG.road) road++;
+      if (r >= h - 4) feet.set(v, (feet.get(v) || 0) + 1);
+    }
+    // Kerb: the ground under you is not road, but the corridor ahead turns into road.
+    if (kerb == null && r < h - 4 && top1(feet) !== SEG.road) {
+      roadRun = road > 0.6 * (b - a) ? roadRun + 1 : 0;
+      if (roadRun >= 2) kerb = groundDist((r + 1.5) / h, tv);
+    }
+    if (bad >= Math.max(1, 0.3 * (b - a))) {
+      if (++run >= 2) {
+        const counts = new Map();
+        for (let rr = r; rr < Math.min(h, r + 4); rr++)
+          for (let c = a; c < b; c++) { const v = mask[rr * w + c]; if (!walk[v]) counts.set(v, (counts.get(v) || 0) + 1); }
+        const atFeet = r >= h - 3;
+        return { d: atFeet ? 0 : groundDist((r + 1.5) / h, tv), cls: top1(counts), r: r + 1, feet: top1(feet), kerb };
+      }
+    } else run = 0;
+  }
+  return { d: Infinity, r: 0, feet: top1(feet), kerb };
+}
+function top1(map) { let k = -1, n = 0; for (const [key, v] of map) if (v > n) { n = v; k = key; } return k; }
+
+function sceneUpdate() {
+  const mid = scanCorridor(0.5), left = scanCorridor(0.2), right = scanCorridor(0.8);
+  S.scene = { mid, left, right, t: performance.now() };
+  sceneCues();
+}
+
+function sceneCues() {
+  const { mid, left, right } = S.scene;
+  if (mid.d == null) { say('Hold the phone upright, pointing forward.', { key: 'tilt', cooldown: 15000 }); return; }
+  if (mid.d < 4.5) {
+    const name = mid.cls >= 0 ? spoken(SEG.labels[mid.cls]) : 'obstacle';
+    // People and vehicles in the path are already announced by the object detector.
+    const dup = S.closest && S.closest.near > 0.3 && (S.closest.name === name || (VEHICLES.has(S.closest.cls) && ['car', 'van', 'bus', 'truck', 'bike', 'motorbike'].includes(name)));
+    if (!dup) {
+      const close = mid.d < 2.3;
+      const dist = close ? 'very close' : `about ${Math.round(mid.d)} metres`;
+      const better = x => x != null && (x === Infinity || x > mid.d + 1.5);
+      const hint = better(left.d) && (!better(right.d) || left.d >= right.d) ? ' More space on your left.'
+        : better(right.d) ? ' More space on your right.' : '';
+      const text = (name === 'steps' || name === 'step' || name === 'escalator') ? `${name} ahead, ${dist}.` : `${name} ahead, ${dist}.${hint}`;
+      say(text, { urgent: close, key: 'scene:' + name, cooldown: close ? 4000 : 7000 });
+    }
+  }
+  if (S.mode !== 'crossing') {
+    if (mid.feet === SEG.road) say('You may be on the road.', { key: 'onroad', cooldown: 15000 });
+    else if (mid.kerb != null && mid.kerb < 5) say(`Kerb ahead. Road in about ${Math.round(mid.kerb)} metres.`, { key: 'kerb', cooldown: 10000 });
+  }
+}
 
 // ---------- Output: speech, beeps, log ----------
 function show(text) {
@@ -97,7 +249,7 @@ const Beep = {
 // and are panned left/right to where it is.
 function beepTick() {
   if (!S.running) return;
-  const c = S.closest;
+  const c = S.beep;
   let wait = 400;
   if (c && S.beeps) {
     Beep.tone(400 + 700 * c.near, 0.07, (c.cx - 0.5) * 2);
@@ -110,6 +262,7 @@ function beepTick() {
 // ---------- Camera + model ----------
 async function start() {
   Beep.init();
+  askSensors(); // tilt + compass; iOS asks permission, which must happen straight after the tap
   // iOS only allows speech after a tap: speak something short now to unlock it.
   if (window.speechSynthesis) { speechSynthesis.cancel(); speechSynthesis.speak(new SpeechSynthesisUtterance(' ')); }
   if (!window.isSecureContext) return say('This page must be opened over https for the camera to work.', { urgent: true });
@@ -129,6 +282,7 @@ async function start() {
       await tf.ready();
       S.model = await cocoSsd.load({ base: 'lite_mobilenet_v2' });
     }
+    initSeg();
     await keepAwake();
     S.running = true;
     startBtn.textContent = 'Stop';
@@ -149,7 +303,7 @@ async function start() {
 
 function stop() {
   S.running = false;
-  S.closest = null;
+  S.closest = null; S.beep = null; S.scene = null;
   if (S.stream) S.stream.getTracks().forEach(t => t.stop());
   S.stream = null;
   video.srcObject = null;
@@ -169,6 +323,7 @@ document.addEventListener('visibilitychange', () => {
 
 async function loop() {
   if (!S.running) return;
+  pumpSeg();
   if (video.readyState >= 2 && !S.busy) {
     S.busy = true;
     try {
@@ -190,12 +345,13 @@ function analyse(preds, W, H) {
     if (!name) continue;
     const [x, y, w, h] = p.bbox;
     const cx = (x + w / 2) / W, hn = h / H, wn = w / W, bottom = (y + h) / H;
-    // Rough distance in metres, assuming the phone is held upright at chest height (~1.3 m)
-    // with a ~60° vertical field of view, so the horizon sits mid-frame.
+    // Rough distance in metres: from a person's height in the picture, or from where a thing
+    // meets the ground (see groundDist).
+    const { tv } = cam(W, H);
     let metres = null;
     const cutOff = y + h > H - 3; // runs off the bottom of the picture: it is right at your feet
-    if (p.class === 'person' && y > 2 && !cutOff) metres = 1.47 / hn;          // people are ~1.7 m tall
-    else if (!cutOff && bottom > 0.53 && p.class !== 'traffic light') metres = 1.3 / Math.tan(rad((bottom - 0.5) * 60)); // where it meets the ground
+    if (p.class === 'person' && y > 2 && !cutOff) metres = 1.7 / (hn * 2 * tv); // people are ~1.7 m tall
+    else if (!cutOff && p.class !== 'traffic light') { const g = groundDist(bottom, tv); if (g !== Infinity) metres = g; }
     let near;
     if (p.class === 'traffic light') near = 0; // never an obstacle
     else if (metres != null) near = Math.max(0, Math.min(1, 1 - (metres - 1) / 6));
@@ -209,6 +365,17 @@ function analyse(preds, W, H) {
   return out;
 }
 
+// How close is the nearest thing in your path (0..1), and where (for left/right beeps)?
+function closeness() {
+  let best = S.closest ? { near: S.closest.near, cx: S.closest.cx } : null;
+  const sc = S.scene && performance.now() - S.scene.t < 1500 ? S.scene.mid : null;
+  if (sc && sc.d != null && sc.d < 5) {
+    const near = sc.d === 0 ? 1 : Math.max(0, Math.min(1, 1 - (sc.d - 1) / 6));
+    if (!best || near > best.near) best = { near, cx: 0.5 };
+  }
+  return best && best.near > 0.3 ? best : null;
+}
+
 function where(o) { return o.side === 'ahead' ? 'ahead' : `on your ${o.side}`; }
 
 function process(preds) {
@@ -219,6 +386,7 @@ function process(preds) {
 
   const inPath = objs.filter(o => o.inPath && o.near > 0.3 && !(S.mode === 'bus' && o.cls === 'bus')).sort((a, b) => b.near - a.near);
   S.closest = inPath[0] || null;
+  S.beep = closeness();
 
   obstacleCues(objs, inPath);
   lightCue(objs);
@@ -231,7 +399,7 @@ function obstacleCues(objs, inPath) {
   const now = performance.now();
   const top = inPath[0];
   if (top) {
-    if (top.near > 0.65) {
+    if (top.near > 0.78) { // closer than about 2.3 m
       const vehicle = VEHICLES.has(top.cls) && top.cls !== 'bicycle';
       say(vehicle ? `Stop. ${top.name} right in front` : `${top.name} very close, ${where(top)}`,
         { urgent: true, key: 'close:' + top.cls, cooldown: 5000 });
@@ -240,9 +408,14 @@ function obstacleCues(objs, inPath) {
       say(`${top.name} ${where(top)}${dist}`, { key: `path:${top.cls}:${top.side}`, cooldown: 6000 });
     }
   }
-  // Path clear: only announced after something was blocking it, and it has stayed clear for 2 s.
-  const blocked = inPath.some(o => o.near > 0.35);
+  // Path clear: only when the ground analysis positively sees walkable ground at least 5 m ahead,
+  // nothing recognised is in the way, it was blocked before, and it has stayed clear for 2 s.
+  // Not recognising anything is never treated as clear.
+  const sc = S.scene && now - S.scene.t < 1500 ? S.scene.mid : null;
+  const blocked = inPath.some(o => o.near > 0.35) || (sc && sc.d != null && sc.d < 5);
+  const sure = sc && sc.d != null && sc.d >= 5;
   if (blocked) { S.pathBlocked = true; S.clearSince = 0; }
+  else if (!sure) S.clearSince = 0;
   else if (S.pathBlocked) {
     if (!S.clearSince) S.clearSince = now;
     else if (now - S.clearSince > 2000) { S.pathBlocked = false; say('Path clear', { key: 'clear', cooldown: 6000 }); }
@@ -445,8 +618,19 @@ function describe() {
   }
   if (S.light.state) parts.push(`traffic light ${S.light.state}`);
   if (S.zebra.side) parts.push(`crossing stripes ${S.zebra.side === 'ahead' ? 'ahead' : 'to your ' + S.zebra.side}`);
-  say(parts.length ? 'I see ' + parts.join('; ') + '.'
-    : 'Nothing recognised ahead. I cannot see holes, kerbs or poles, so keep using your cane.', { urgent: true, cooldown: 0 });
+  const lead = [];
+  const sc = S.scene && performance.now() - S.scene.t < 2000 ? S.scene : null;
+  if (sc && sc.mid.d == null) lead.push('I cannot see the ground. Hold the phone upright, pointing forward.');
+  else if (sc) {
+    const m = sc.mid, fmt = d => d == null ? 'unknown' : d === Infinity ? 'clear' : d === 0 ? 'blocked right in front' : `about ${Math.round(d)} metres`;
+    const name = m.cls >= 0 ? spoken(SEG.labels[m.cls]) : '';
+    lead.push(m.d === Infinity ? 'Straight ahead: walkable ground as far as I can see.'
+      : `Straight ahead: ${name || 'something'} ${m.d === 0 ? 'right in front of you' : 'in ' + fmt(m.d)}.`);
+    lead.push(`Left: ${fmt(sc.left.d)}. Right: ${fmt(sc.right.d)}.`);
+    if (m.feet >= 0 && SEG.walk[m.feet]) lead.push(`You are on ${SEG.labels[m.feet]}.`);
+  } else if (SEG.failed) lead.push('Ground analysis is not working, so walls and poles are not detected.');
+  else lead.push('Ground analysis is still loading.');
+  say(lead.join(' ') + (parts.length ? ' I also see ' + parts.join('; ') + '.' : ''), { urgent: true, cooldown: 0 });
 }
 
 // ---------- Drawing (for sighted helpers testing it) ----------
@@ -456,16 +640,12 @@ function draw(objs, W, H) {
   octx.clearRect(0, 0, W, H);
   octx.lineWidth = Math.max(3, W / 200);
   octx.font = `bold ${Math.round(W / 28)}px sans-serif`;
-  // Walking corridor
-  octx.strokeStyle = 'rgba(255,212,0,.5)';
-  octx.setLineDash([12, 10]);
-  octx.strokeRect(W * 0.3, 0, W * 0.4, H);
-  octx.setLineDash([]);
+  drawScene(W, H);
   for (const o of objs) {
     const [x, y, w, h] = o.box;
     let col = '#ffffff';
     if (o.cls === 'traffic light') col = o.colour === 'red' ? '#ff4d4d' : o.colour === 'green' ? '#3ddc84' : '#ffffff';
-    else if (o.inPath && o.near > 0.65) col = '#ff4d4d';
+    else if (o.inPath && o.near > 0.78) col = '#ff4d4d';
     else if (o.inPath && o.near > 0.3) col = '#ffd400';
     octx.strokeStyle = col;
     octx.strokeRect(x, y, w, h);
@@ -479,6 +659,34 @@ function draw(objs, W, H) {
   if (S.zebra.side) {
     octx.fillStyle = 'rgba(255,255,255,.85)';
     octx.fillText(`stripes: ${S.zebra.side}`, 12, H - 16);
+  }
+}
+
+// Walkable ground tinted green; your corridor drawn up to where it is blocked (red line).
+function drawScene(W, H) {
+  const sc = S.scene;
+  if (!sc || !SEG.mask || performance.now() - sc.t > 1500) return;
+  const { mask, w, h, walk } = SEG, cw = W / w, ch = H / h;
+  octx.fillStyle = 'rgba(61,220,132,.28)';
+  for (let r = 0; r < h; r++) for (let c = 0; c < w; c++) if (walk[mask[r * w + c]]) octx.fillRect(c * cw, r * ch, cw + 0.5, ch + 0.5);
+  const { tv, th } = cam(W, H), m = sc.mid, stop = m.d == null ? h : m.r ?? 0;
+  octx.fillStyle = 'rgba(255,212,0,.35)';
+  for (let r = h - 1; r >= stop; r--) {
+    const d = groundDist((r + 0.5) / h, tv);
+    if (d === Infinity) break;
+    const hw = HALF_WIDTH / (d * th) / 2;
+    octx.fillRect((0.5 - hw) * W, r * ch, 2 * hw * W, ch + 0.5);
+  }
+  if (m.d != null && m.d !== Infinity) {
+    const y = stop * ch;
+    octx.strokeStyle = '#ff4d4d';
+    octx.beginPath(); octx.moveTo(W * 0.2, y); octx.lineTo(W * 0.8, y); octx.stroke();
+    const label = `${m.cls >= 0 ? spoken(SEG.labels[m.cls]) : 'obstacle'} ${m.d === 0 ? 'here' : '~' + Math.round(m.d) + 'm'}`;
+    octx.fillStyle = '#ff4d4d';
+    const tw = octx.measureText(label).width + 12, lh = W / 22;
+    octx.fillRect(W / 2 - tw / 2, Math.max(0, y - lh), tw, lh);
+    octx.fillStyle = '#000';
+    octx.fillText(label, W / 2 - tw / 2 + 6, Math.max(lh * 0.8, y - lh * 0.2));
   }
 }
 
@@ -523,7 +731,11 @@ function getPosition() {
     { enableHighAccuracy: true, timeout: 15000, maximumAge: 5000 }));
 }
 
-async function askCompass() {
+// Compass heading (for directions) and tilt (so distances stay right when the phone tips forward).
+let sensorsAsked = false;
+async function askSensors() {
+  if (sensorsAsked) return;
+  sensorsAsked = true;
   try {
     if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission)
       await DeviceOrientationEvent.requestPermission();
@@ -531,6 +743,11 @@ async function askCompass() {
   const onOri = e => {
     if (typeof e.webkitCompassHeading === 'number') S.heading = e.webkitCompassHeading;
     else if (e.absolute && typeof e.alpha === 'number') S.heading = (360 - e.alpha) % 360;
+    // Upright portrait phone: beta = 90. Tipping the top away (camera looking down) lowers beta.
+    if (typeof e.beta === 'number' && Math.abs(e.gamma || 0) < 45) {
+      const p = Math.max(-40, Math.min(70, 90 - e.beta));
+      S.pitch = S.pitch * 0.85 + p * 0.15;
+    }
   };
   window.addEventListener('deviceorientationabsolute', onOri);
   window.addEventListener('deviceorientation', onOri);
@@ -579,7 +796,7 @@ async function fetchRoute(from, to) {
 
 async function startRoute(to, label) {
   Beep.init();
-  await askCompass();
+  await askSensors();
   try {
     say(`Planning a walking route to ${label}`, { urgent: true, cooldown: 0 });
     const here = await getPosition();
@@ -683,6 +900,9 @@ $('#whichWay').addEventListener('click', whichWay);
 $('#repeat').addEventListener('click', () => { const N = S.nav; if (N) say(instruction(N.steps[N.idx] || N.steps.at(-1)), { urgent: true, cooldown: 0 }); });
 $('#endRoute').addEventListener('click', () => endRoute());
 const optVoice = $('#optVoice'), optBeeps = $('#optBeeps'), optRate = $('#optRate');
+const optHeight = $('#optHeight');
+optHeight.value = S.height;
+optHeight.addEventListener('change', () => { const v = +optHeight.value; if (v >= 100 && v <= 220) { S.height = v; saveSettings(); } });
 optVoice.checked = S.voice; optBeeps.checked = S.beeps; optRate.value = S.rate;
 optVoice.addEventListener('change', () => { S.voice = optVoice.checked; saveSettings(); });
 optBeeps.addEventListener('change', () => { S.beeps = optBeeps.checked; saveSettings(); });
@@ -690,5 +910,5 @@ optRate.addEventListener('change', () => { S.rate = +optRate.value; saveSettings
 setMode(S.mode, false);
 
 // Expose a few internals for automated tests only.
-window.__sg = { S, analyse, lightColour, instruction, dist, bearing };
+window.__sg = { S, SEG, analyse, lightColour, instruction, dist, bearing, scanCorridor };
 }
