@@ -73,7 +73,7 @@ Tips for testing:
 Everything runs on the phone; video frames are not sent anywhere.
 
 - **Where walkable ground ends (main obstacle detection):** a scene-segmentation model (SegFormer-B0 trained on
-  ADE20K, 4 MB, run with ONNX Runtime Web in a background worker) labels every part of the picture: floor,
+  ADE20K, run with ONNX Runtime Web in a background worker) labels every part of the picture: floor,
   sidewalk, road, grass, wall, door, glass, pole, fence, railing, steps, car, person, tree, water and ~140 more.
   The app then walks up an 80 cm-wide corridor from your feet, drawn with the correct perspective, until the
   ground stops being walkable. That gives "what is blocking me and how far", works for things the object
@@ -101,6 +101,14 @@ Everything runs on the phone; video frames are not sent anywhere.
 - **Bus number and text reading:** Tesseract.js text recognition, done on the phone.
 - **Walking routes:** OpenStreetMap: place search from Nominatim, walking routes from the FOSSGIS OSRM server (`routing.openstreetmap.de`). These free public services are fine for a prototype but not for a real launch.
 
+## Graphics chip (WebGPU)
+
+The ground analysis runs on the phone's graphics chip through WebGPU when the browser offers it (Safari on
+iOS 26 or later, Chrome on Android). Otherwise it runs on the processor. Before using the chip, the app does a
+test run, and it switches back to the processor by itself if the chip fails. The top-left corner of the camera
+view shows where it runs and how long each picture takes, for example `GPU 60 ms` or `CPU 300 ms`. To compare,
+untick **Use the graphics chip** in Settings. The first start with the chip downloads 8 to 15 MB once.
+
 ## Known limits (and what the native app would fix)
 
 | Limit in this web prototype | Fix in a native iPhone app |
@@ -120,5 +128,6 @@ Everything runs on the phone; video frames are not sent anywhere.
 - `style.css`: high-contrast, large-target styling
 - `app.js`: camera, recognition, ground corridor, cues, crossing, bus, text reading, navigation
 - `seg-worker.js`: runs the ground-segmentation model in the background
-- `models/segformer/`: the segmentation model ([Xenova/segformer-b0-finetuned-ade-512-512](https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512), from NVIDIA's SegFormer; check its licence before any commercial use)
+- `models/segformer/`: the segmentation model in three versions: `model_fp16.onnx` (8 MB, graphics chip with
+  half precision), `model.onnx` (15 MB, graphics chip without it) and `model_quantized.onnx` (4 MB, processor) ([Xenova/segformer-b0-finetuned-ade-512-512](https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512), from NVIDIA's SegFormer; check its licence before any commercial use)
 - `manifest.json`, `icon-*.png`: "Add to Home Screen" support

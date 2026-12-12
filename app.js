@@ -23,11 +23,11 @@ const S = {
 // Settings remembered on this phone
 try {
   const saved = JSON.parse(localStorage.getItem('sg-settings') || '{}');
-  Object.assign(S, pick(saved, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height']));
+  Object.assign(S, pick(saved, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height', 'gpu']));
 } catch {}
 function pick(o, keys) { const r = {}; for (const k of keys) if (k in o) r[k] = o[k]; return r; }
 function saveSettings() {
-  try { localStorage.setItem('sg-settings', JSON.stringify(pick(S, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height']))); } catch {}
+  try { localStorage.setItem('sg-settings', JSON.stringify(pick(S, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height', 'gpu']))); } catch {}
 }
 
 // COCO classes we care about, with spoken names. Others are ignored.
@@ -101,7 +101,8 @@ async function initSeg() {
     SEG.worker = w;
     w.onmessage = e => {
       const m = e.data;
-      if (m.type === 'ready') SEG.ready = true;
+      if (m.type === 'ready') { SEG.ready = true; SEG.backend = m.backend; show(`Ground analysis running on the ${m.backend.startsWith('GPU') ? 'graphics chip' : 'processor'}.`); }
+      else if (m.type === 'note') console.warn(m.message);
       else if (m.type === 'mask') {
         Object.assign(SEG, { busy: false, mask: m.mask, w: m.w, h: m.h, ms: m.ms });
         if (S.running) { guide(); pumpSeg(); } // start the next frame straight away
@@ -112,8 +113,16 @@ async function initSeg() {
       }
     };
     w.onerror = e => { console.error(e); segFailed(); };
-    w.postMessage({ type: 'init', url: new URL('models/segformer/model_quantized.onnx', location.href).href });
+    const url = f => new URL('models/segformer/' + f, location.href).href;
+    w.postMessage({ type: 'init', gpu: S.gpu !== false,
+      urls: { fp16: url('model_fp16.onnx'), fp32: url('model.onnx'), cpu: url('model_quantized.onnx') } });
   } catch (e) { console.error(e); segFailed(); }
+}
+// Switch between graphics chip and processor: start the analysis again.
+function restartSeg() {
+  if (SEG.worker) SEG.worker.terminate();
+  Object.assign(SEG, { worker: null, ready: false, busy: false, failed: false, mask: null, backend: '' });
+  if (S.running) initSeg();
 }
 function segFailed() {
   if (SEG.failed) return;
@@ -875,8 +884,8 @@ function drawScene(W, H) {
   // How long one ground analysis takes on this phone (for testing).
   octx.save();
   octx.font = `bold ${Math.round(W / 30)}px sans-serif`;
-  octx.fillStyle = 'rgba(0,0,0,.6)'; octx.fillRect(8, 8, W / 4.2, W / 22);
-  octx.fillStyle = '#fff'; octx.fillText(`${SEG.ms} ms`, 14, 8 + W / 30);
+  octx.fillStyle = 'rgba(0,0,0,.6)'; octx.fillRect(8, 8, W / 3, W / 22);
+  octx.fillStyle = '#fff'; octx.fillText(`${SEG.backend || ''} ${SEG.ms} ms`, 14, 8 + W / 30);
   octx.restore();
 }
 
@@ -1092,7 +1101,7 @@ function recEntry(kind, d) {
     free: G.rays ? G.rays.map(r => (r.free == null ? null : +r.free.toFixed(2))) : null,
     pitch: +S.pitch.toFixed(1), heading: S.heading == null ? null : Math.round(S.heading), height: S.height,
     feet: G.feet >= 0 ? SEG.labels[G.feet] : null,
-    mask: SEG.mask ? b64(SEG.mask) : null, mw: SEG.w, mh: SEG.h, fw: SEG.frameW, fh: SEG.frameH, segMs: SEG.ms,
+    mask: SEG.mask ? b64(SEG.mask) : null, mw: SEG.w, mh: SEG.h, fw: SEG.frameW, fh: SEG.frameH, segMs: SEG.ms, backend: SEG.backend,
     img: recSnap(),
   };
 }
@@ -1173,6 +1182,9 @@ $('#optRecord').addEventListener('change', e => recToggle(e.target.checked));
 $('#recMark').addEventListener('click', recMark);
 $('#recSave').addEventListener('click', recSave);
 $('#recClear').addEventListener('click', () => { REC.items = []; REC.marks = 0; REC.started = performance.now(); recUI(); say('Recording cleared.', { urgent: true, cooldown: 0 }); });
+const optGpu = $('#optGpu');
+optGpu.checked = S.gpu !== false;
+optGpu.addEventListener('change', () => { S.gpu = optGpu.checked; saveSettings(); restartSeg(); });
 const optHeight = $('#optHeight');
 optHeight.value = S.height;
 optHeight.addEventListener('change', () => { const v = +optHeight.value; if (v >= 100 && v <= 220) { S.height = v; saveSettings(); } });
