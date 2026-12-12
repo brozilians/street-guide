@@ -12,7 +12,7 @@ Works on **iPhone (Safari)** and **Android (Chrome)** from the same link. On And
 
 | Mode / feature | What you hear |
 |---|---|
-| **Walk** | One short instruction at a time, only when it changes: **"Go straight."** · **"Wall ahead. Bear left."** / **"Person ahead. Go right."** · **"Way open to your left. Turn left slowly."** · **"Wall in 3 metres. Slow down."** · **"Stop. Door ahead. Then go left."** · **"Stop. Wall ahead. Sweep the phone slowly left and right to find a way."** It keeps you on the pavement ("Kerb ahead. Bear left.") and warns about cars and bikes close beside you. |
+| **Walk** | One short instruction at a time, only when it changes: **"Go straight."** · **"Wall ahead. Bear left."** / **"Person ahead. Go right."** · **"Way open to your left. Turn left slowly."** · **"Wall in 3 metres. Slow down."** · **"Stop. Door ahead. Then go left."** · **"Stop. Wall ahead. Sweep the phone slowly left and right to find a way."** It keeps you on the pavement ("Kerb ahead. Bear left."), follows paths through parks and grass ("Path bends right. Bear right.", "End of the path ahead."), warns at once when a person or vehicle steps in front of you, and warns about cars and bikes close beside you. |
 | **Crossing** | "Signal red. Wait." / "Signal green. Listen for traffic before crossing." and "Crossing stripes to your left. Turn slightly left." (experimental) |
 | **Bus** | Type your bus number. "Bus ahead. Checking the number." then "Your bus, 42, is here." (with a chime) or "Bus 17. Not yours." |
 | **What's ahead?** | One summary of everything it sees right now. |
@@ -87,6 +87,12 @@ Everything runs on the phone; video frames are not sent anywhere.
   remembered from the last 6 seconds of compass directions gives "Way open to your left". Blocked
   within 1.4 m indoors (2 m outdoors) = "Stop". Indoors or outdoors is decided from what you are standing on (floor or rug vs pavement, road, grass). Instructions change only after being seen in 2–3 analyses in a row, so they
   don't flicker; obstacles count immediately, "clear" only once it persists.
+- **Speed:** the ground analysis runs back to back at 192×256 pixels (the time per analysis is shown in the
+  top-left corner of the camera view). More caution acts after one analysis when close, two otherwise; less
+  caution waits for three. The faster people-and-vehicle detector gives an immediate "Person ahead" warning.
+- **Path following:** on a paved path with grass or earth around it, each line also measures how far it stays
+  on the path; if another direction stays on it 2 m longer than straight ahead, you hear "Path bends left/right".
+  With grass on both sides and no cars seen for 10 s, asphalt the model calls "road" is treated as a path.
 - **Distance:** from where things meet the ground, using the camera's field of view, your height and the
   phone's tilt sensor; for people, also from their height in the picture. Expect about ±30%. The phone can't
   see the ground closer than about 2 m when held upright, so anything closer is reported as "very close".

@@ -82,7 +82,8 @@ const spoken = label => SPOKEN[label] || 'obstacle';
 const SEG = { worker: null, ready: false, busy: false, failed: false, labels: [], walk: null, road: -1,
   mask: null, w: 0, h: 0, frameW: 0, frameH: 0, ms: 0 };
 const segCanvas = document.createElement('canvas');
-segCanvas.width = 256; segCanvas.height = 320;
+// 192x256 is about twice as fast as 256x320 and agrees on ~96% of the walkable-ground map.
+segCanvas.width = 192; segCanvas.height = 256;
 const sctx = segCanvas.getContext('2d', { willReadFrequently: true });
 
 async function initSeg() {
@@ -93,6 +94,9 @@ async function initSeg() {
     SEG.walk = new Uint8Array(SEG.labels.length);
     for (const n of WALK_NAMES) { const i = SEG.labels.indexOf(n); if (i >= 0) SEG.walk[i] = 1; }
     SEG.road = SEG.labels.indexOf('road');
+    SEG.paved = new Uint8Array(SEG.labels.length); SEG.soft = new Uint8Array(SEG.labels.length);
+    for (const n of ['floor', 'road', 'sidewalk', 'path', 'runway', 'rug']) SEG.paved[SEG.labels.indexOf(n)] = 1;
+    for (const n of ['grass', 'earth', 'field', 'sand', 'dirt track', 'land']) SEG.soft[SEG.labels.indexOf(n)] = 1;
     const w = new Worker('seg-worker.js');
     SEG.worker = w;
     w.onmessage = e => {
@@ -100,7 +104,7 @@ async function initSeg() {
       if (m.type === 'ready') SEG.ready = true;
       else if (m.type === 'mask') {
         Object.assign(SEG, { busy: false, mask: m.mask, w: m.w, h: m.h, ms: m.ms });
-        if (S.running) guide();
+        if (S.running) { guide(); pumpSeg(); } // start the next frame straight away
       } else if (m.type === 'error') {
         console.error('segmentation:', m.message);
         SEG.busy = false;
@@ -121,9 +125,9 @@ function pumpSeg() {
   if (!SEG.ready || SEG.busy || video.readyState < 2) return;
   SEG.busy = true;
   SEG.frameW = video.videoWidth; SEG.frameH = video.videoHeight;
-  sctx.drawImage(video, 0, 0, 256, 320);
-  const img = sctx.getImageData(0, 0, 256, 320);
-  SEG.worker.postMessage({ type: 'run', data: img.data, width: 256, height: 320 }, [img.data.buffer]);
+  sctx.drawImage(video, 0, 0, segCanvas.width, segCanvas.height);
+  const img = sctx.getImageData(0, 0, segCanvas.width, segCanvas.height);
+  SEG.worker.postMessage({ type: 'run', data: img.data, width: segCanvas.width, height: segCanvas.height }, [img.data.buffer]);
 }
 
 // ---------- Guidance: turn the scene into simple instructions ----------
@@ -175,23 +179,43 @@ function castRays() {
     const lim = OUTDOOR_GROUND.includes(SEG.labels[G.feet]) ? OUTDOOR : INDOOR;
     GO_D = lim.go; STOP_D = lim.stop;
   }
+  // Paved surface under you with grass or earth around it = a path through a park: follow the path.
+  // (The model often calls park asphalt "road"; with grass around and no cars about, it is a path.)
+  let soft = 0, lower = 0, softL = 0, softR = 0, third = 0;
+  for (let r = h >> 1; r < h; r++) for (let c = 0; c < w; c++) {
+    lower++;
+    if (!SEG.soft[mask[r * w + c]]) continue;
+    soft++;
+    if (c < w / 3) softL++; else if (c >= (2 * w) / 3) softR++;
+  }
+  third = lower / 3;
+  G.softFrac = soft / lower;
+  // Grass on BOTH sides and no cars seen for 10 s: a park path, not a road (a pavement with a grass strip
+  // beside a real road keeps its kerb warnings).
+  G.parkLike = softL / third >= 0.2 && softR / third >= 0.2 && performance.now() - (S.lastVehicleAt || -1e9) > 10000;
+  G.follow = SEG.paved[G.feet] === 1 && G.softFrac >= 0.1;
   // On the pavement the road counts as "not walkable", which keeps you off it (not in Crossing mode).
-  const avoidRoad = S.mode !== 'crossing' && G.feet !== SEG.road;
+  const avoidRoad = S.mode !== 'crossing' && G.feet !== SEG.road && !G.parkLike;
   const ok = v => walk[v] === 1 && !(avoidRoad && v === SEG.road);
   const rays = [];
   for (let k = -RAYS; k <= RAYS; k++) {
     const t = g.maxT * k / RAYS, s = Math.sin(t), c = Math.cos(t);
     let seen = false, start = 0, free = 0, run = 0, firstBad = 0, cls = -1, exit = false, blocked = false;
+    let stay = null, offRun = 0; // how far this line stays on the paved path (path-following)
     for (let d = 1; d <= MAX_D + 1e-6; d += 0.25) {
-      let bad = 0, out = 0, lab = -1;
-      for (const o of OFFSETS) {
-        const pt = projectF(d * s + o * c, d * c - o * s, g);
+      let bad = 0, out = 0, lab = -1, pavedHere = 0;
+      for (let j = 0; j < OFFSETS.length; j++) {
+        const o = OFFSETS[j], pt = projectF(d * s + o * c, d * c - o * s, g);
         if (!pt) { out++; continue; }
         const v = mask[Math.floor(pt[1] * h) * w + Math.floor(pt[0] * w)];
         if (!ok(v)) { bad++; lab = v; }
+        if (j >= 1 && j <= 3 && SEG.paved[v]) pavedHere++; // the middle three samples
       }
       if (out) { if (!seen) continue; exit = true; break; } // too close to see yet / left the picture
       if (!seen) { seen = true; start = d; free = d; }
+      if (G.follow && !blocked && offRun < 2) {
+        if (pavedHere >= 2) { stay = d; offRun = 0; } else offRun++;
+      }
       if (bad) {
         if (!run) { firstBad = d; cls = lab; }
         if (++run >= 2) { blocked = true; break; }
@@ -200,7 +224,7 @@ function castRays() {
     if (!seen) { rays.push({ k, t, free: null }); continue; }
     // Blocked at the nearest point the camera can see: it is at most that far (could be closer).
     if (blocked) free = firstBad <= start ? (start <= STOP_D ? 0 : start) : firstBad;
-    rays.push({ k, t, free, cls, exit, start });
+    rays.push({ k, t, free, cls, exit, start, stay: stay ?? (G.follow ? 0 : null) });
   }
   // Smooth over time: obstacles count straight away, "clear" has to persist.
   // If you have turned since the last look, the rays point somewhere new: start afresh.
@@ -253,10 +277,24 @@ function decide({ rays, maxT }) {
   // Prefer what the ground analysis saw at the blocking point; use the object detector's name only
   // when that is unclear (it can mistake hanging coats for a person).
   if (name === 'obstacle' && S.closest && S.closest.near > 0.5) name = S.closest.name;
-  if (f0 >= GO_D) return { state: 'go', f0 };
+  const side = r => (r.t < 0 ? 'left' : 'right'), pref = navSide();
+  const onPath = r => G.follow && r.stay != null && r.stay >= GO_D;
+  const score = r => Math.abs(r.t) - (pref && side(r) === pref ? rad(6) : 0) - (onPath(r) ? rad(10) : 0);
+  if (f0 >= GO_D) {
+    // Following a path: does it bend away from straight ahead?
+    // Look up to ~6 m ahead: announce the bend as soon as another direction stays on the path
+    // clearly (2 m) longer than straight ahead, so there is time to follow it.
+    if (G.follow && mid.stay != null && mid.stay < 6) {
+      const stays = rays.filter(r => r.free != null && r.free >= GO_D && r.stay >= Math.min(MAX_D - 0.5, mid.stay + 2)).sort((a, b) => score(a) - score(b));
+      if (stays.length) return { state: 'bend', dir: side(stays[0]), big: Math.abs(stays[0].t) > rad(9), f0 };
+      const edge = rays.filter(r => Math.abs(r.k) >= RAYS - 1 && r.exit && r.stay >= 2).sort((a, b) => b.stay - a.stay);
+      if (edge.length) return { state: 'bend', dir: side(edge[0]), big: true, sharp: true, f0 };
+      if (mid.stay < 2.5) return { state: 'pathend', f0 };
+    }
+    return { state: 'go', f0 };
+  }
   // A kerb a couple of metres ahead is a reason to steer, not to stop.
-  const halt = f0 < STOP_D && !(name === 'kerb' && f0 > 0), side = r => (r.t < 0 ? 'left' : 'right'), pref = navSide();
-  const score = r => Math.abs(r.t) - (pref && side(r) === pref ? rad(6) : 0);
+  const halt = f0 < STOP_D && !(name === 'kerb' && f0 > 0);
   // 1. A clear direction within view: veer towards the one closest to straight ahead.
   const clear = rays.filter(r => r.free != null && r.free >= GO_D).sort((a, b) => score(a) - score(b));
   if (clear.length) return { state: 'veer', dir: side(clear[0]), big: Math.abs(clear[0].t) > rad(9), halt, name, f0 };
@@ -276,6 +314,8 @@ function guideText(d) {
   const N = cap(d.name || 'obstacle');
   switch (d.state) {
     case 'go': return 'Go straight.';
+    case 'bend': return d.sharp ? `Path turns ${d.dir}. Turn ${d.dir}.` : `Path bends ${d.dir}. ${d.big ? 'Go' : 'Bear'} ${d.dir}.`;
+    case 'pathend': return 'End of the path ahead.';
     case 'veer': return d.halt ? `Stop. ${N} ahead. Then ${d.big ? 'go' : 'bear'} ${d.dir}.` : `${N} ahead. ${d.big ? 'Go' : 'Bear'} ${d.dir}.`;
     case 'turn': return `${d.halt ? 'Stop. ' : ''}${N} ahead. ${d.mem ? 'Way open to your' : 'Path turns'} ${d.dir}. Turn ${d.dir} slowly.`;
     case 'slow': return `${N} in ${d.f0 < 2.5 ? 'about ' + (Math.round(d.f0 * 2) / 2) : Math.round(d.f0)} metres. Slow down.`;
@@ -284,7 +324,7 @@ function guideText(d) {
   }
 }
 const GUIDE_SIGN = {
-  go: ['↑', 'Go straight', 'go'], veer: ['', '', 'veer'], turn: ['', '', 'veer'], slow: ['!', 'Slow down', 'slow'],
+  go: ['↑', 'Go straight', 'go'], veer: ['', '', 'veer'], bend: ['', '', 'veer'], pathend: ['!', 'Path ends', 'slow'], turn: ['', '', 'veer'], slow: ['!', 'Slow down', 'slow'],
   stop: ['■', 'Stop', 'stop'], unknown: ['?', 'Point ahead', 'unknown'],
 };
 function showGuide(d) {
@@ -292,6 +332,7 @@ function showGuide(d) {
   let [icon, word, cls] = GUIDE_SIGN[d.state];
   if (d.state === 'veer') { icon = d.dir === 'left' ? '↖' : '↗'; word = `${d.big ? 'Go' : 'Bear'} ${d.dir}`; }
   if (d.state === 'turn') { icon = d.dir === 'left' ? '←' : '→'; word = `Turn ${d.dir}`; }
+  if (d.state === 'bend') { icon = d.dir === 'left' ? '↖' : '↗'; word = d.sharp ? `Turn ${d.dir}` : `Bear ${d.dir}`; }
   if (d.halt) { cls = 'stop'; word = 'Stop, then ' + word.toLowerCase(); }
   el.className = 'guide ' + cls;
   el.textContent = `${icon} ${word}`;
@@ -304,21 +345,26 @@ function guide() {
   const key = d.state + (d.dir || '') + (d.halt ? '!' : '');
   if (key === G.cand) G.count++; else { G.cand = key; G.count = 1; }
   const urgent = d.state === 'stop' || d.halt;
-  if (key !== G.key && G.count >= (urgent ? 2 : 3)) {       // a new instruction
+  // More caution than now: act after 1 analysis if it's close, 2 otherwise. Less caution: wait for 3.
+  const sNew = severity(d), sNow = G.dcs ? severity(G.dcs) : 0;
+  const need = sNew > sNow ? (sNew >= 3 ? 1 : 2) : 3;
+  if (key !== G.key && G.count >= need) {                    // a new instruction
     G.key = key; G.dcs = d;
     showGuide(d);
     speakGuide(d, true);
     recGuide(d, true);
   } else if (key === G.key) {                                // same instruction: refresh, repeat now and then
     G.dcs = d;
-    const every = urgent ? 3000 : { veer: 4000, turn: 4000, slow: 5000, unknown: 12000 }[d.state];
+    const every = urgent ? 3000 : { veer: 4000, turn: 4000, bend: 6000, slow: 5000, pathend: 10000, unknown: 12000 }[d.state];
     if (every && now - G.said > every) speakGuide(d, false);
   }
   recGuide(d, false);
   // Held perfectly upright, the camera can't see the floor within ~2 m of your feet.
   if (S.hasTilt && S.pitch < 8 && S.mode !== 'bus') say('Tilt the phone a little down, so I can see the floor near your feet.', { key: 'tilt-down', cooldown: 45000 });
-  if (S.mode !== 'crossing' && G.feet === SEG.road) say('You may be on the road.', { key: 'onroad', cooldown: 15000 });
+  if (S.mode !== 'crossing' && G.feet === SEG.road && !G.parkLike) say('You may be on the road.', { key: 'onroad', cooldown: 15000 });
 }
+const SEV = { go: 0, bend: 1, pathend: 1, unknown: 1, veer: 2, turn: 2, slow: 3, stop: 4 };
+const severity = d => (d.halt ? 4 : SEV[d.state] ?? 1);
 function speakGuide(d, changed) {
   if (S.mode === 'bus' && d.state !== 'stop' && !d.halt) return; // waiting at a stop: only warn
   G.said = performance.now();
@@ -392,7 +438,10 @@ function beepTick() {
   const pan = d && d.dir === 'left' ? -1 : d && d.dir === 'right' ? 1 : 0;
   if (S.beeps && d && !(S.mode === 'bus' && d.state !== 'stop' && !d.halt)) {
     if (d.state === 'stop' || d.halt) { Beep.tone(1000, 0.06, pan, 0.28); wait = 260; }
+    else if (G.fastUntil > performance.now()) { Beep.tone(850, 0.06, 0, 0.24); wait = 300; } // fast-lane warning
     else if (d.state === 'go') { Beep.tone(330, 0.05, 0, 0.07); wait = 1400; }
+    else if (d.state === 'bend') { Beep.tone(600, 0.06, pan, 0.18); wait = d.big ? 450 : 750; }
+    else if (d.state === 'pathend') { Beep.tone(500, 0.08, 0, 0.15); wait = 900; }
     else if (d.state === 'veer') { Beep.tone(660, 0.07, pan, 0.22); wait = d.big ? 380 : 650; }
     else if (d.state === 'turn') { Beep.tone(520, 0.06, pan, 0.22); setTimeout(() => Beep.tone(520, 0.06, pan, 0.22), 130); wait = 800; }
     else if (d.state === 'slow') { Beep.tone(800, 0.07, 0, 0.2); wait = 500; }
@@ -522,11 +571,25 @@ function process(preds) {
   const inPath = objs.filter(o => o.inPath && o.near > 0.3 && !(S.mode === 'bus' && o.cls === 'bus')).sort((a, b) => b.near - a.near);
   S.closest = inPath[0] || null;
 
+  if (objs.some(o => VEHICLES.has(o.cls) && o.cls !== 'bicycle')) S.lastVehicleAt = performance.now();
+  fastWarn();
   obstacleCues(objs, inPath);
   lightCue(objs);
   if (S.mode === 'crossing') zebraCue(W, H); else S.zebra.side = null;
   if (S.mode === 'bus') busCue(objs, W);
   draw(objs, W, H);
+}
+
+// The object detector runs several times faster than the ground analysis. If it sees someone or
+// something step into your path while the guide still says go, warn at once; directions follow.
+function fastWarn() {
+  const now = performance.now(), c = S.closest;
+  if (!G.dcs || now - G.at > 1500 || S.mode === 'bus' || !c || c.cls === 'traffic light') return;
+  if (severity(G.dcs) >= 2) return; // already warning
+  const close = c.metres != null ? c.metres <= GO_D : c.near > 0.7;
+  if (!close) return;
+  G.fastUntil = now + 1500;
+  say(`${c.name} ahead${c.metres != null ? `, ${c.metres} metres` : ''}.`, { urgent: true, key: 'fast:' + c.cls, cooldown: 5000, buzz: BUZZ.slow });
 }
 
 function obstacleCues(objs, inPath) {
@@ -809,6 +872,12 @@ function drawScene(W, H) {
     octx.lineWidth = r.k === 0 ? Math.max(6, W / 90) : Math.max(3, W / 220);
     octx.beginPath(); octx.moveTo(a[0] * W, a[1] * H); octx.lineTo(b[0] * W, b[1] * H); octx.stroke();
   }
+  // How long one ground analysis takes on this phone (for testing).
+  octx.save();
+  octx.font = `bold ${Math.round(W / 30)}px sans-serif`;
+  octx.fillStyle = 'rgba(0,0,0,.6)'; octx.fillRect(8, 8, W / 4.2, W / 22);
+  octx.fillStyle = '#fff'; octx.fillText(`${SEG.ms} ms`, 14, 8 + W / 30);
+  octx.restore();
 }
 
 // ---------- Walking navigation (OpenStreetMap) ----------
