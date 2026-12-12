@@ -137,13 +137,15 @@ function pumpSeg() {
 //   slow   - blocked a few metres ahead, no way round in view          "Wall in 3 metres. Slow down."
 //   stop   - blocked within STOP_D metres, no way round in view        "Stop. Wall ahead. Turn slowly to find a way."
 // veer/turn also carry "halt" when the obstacle is already very close: "Stop. Wall ahead. Then go left."
-const HALF_WIDTH = 0.35; // metres either side of your centre line
-const GO_D = 4, STOP_D = 2.3, MAX_D = 8, RAYS = 7; // 2*RAYS+1 directions
+const HALF_WIDTH = 0.25; // metres either side of your centre line: 50 cm fits doorways and hallways
+// Tuned for indoors too, where rooms and hallways are only a few metres long:
+// "go" needs GO_D metres of clear floor, "stop" when something is closer than STOP_D.
+const GO_D = 2.5, STOP_D = 1.4, MAX_D = 8, RAYS = 7; // 2*RAYS+1 directions
 const G = { key: '', cand: '', count: 0, said: 0, at: 0, dcs: null, rays: null, smooth: [], feet: -1 };
 // Short memory of what was seen in each compass direction (5° bins), so openings seen while
 // sweeping the phone can be suggested after it points elsewhere. The camera only sees ~40° across.
 const MEM = new Array(72).fill(null), MEM_MS = 6000;
-const OFFSETS = [-1, -2 / 3, -1 / 3, 0, 1 / 3, 2 / 3, 1].map(f => f * 0.35); // across your body width, every ~12 cm
+const OFFSETS = [-1, -0.5, 0, 0.5, 1].map(f => f * HALF_WIDTH); // across your body width, every ~12 cm
 
 // Ground point (x metres right, z metres ahead) -> position in the picture (0..1), or null if out of view.
 function projectF(x, z, g) {
@@ -188,7 +190,8 @@ function castRays() {
       } else { run = 0; free = d; }
     }
     if (!seen) { rays.push({ k, t, free: null }); continue; }
-    if (blocked) free = firstBad <= start ? 0 : firstBad; // 0 = blocked right in front of you
+    // Blocked at the nearest point the camera can see: it is at most that far (could be closer).
+    if (blocked) free = firstBad <= start ? (start <= STOP_D ? 0 : start) : firstBad;
     rays.push({ k, t, free, cls, exit, start });
   }
   // Smooth over time: obstacles count straight away, "clear" has to persist.
@@ -239,8 +242,9 @@ function decide({ rays, maxT }) {
   if (mid.free == null) return { state: 'unknown' };
   const f0 = mid.free;
   let name = mid.cls >= 0 ? spoken(SEG.labels[mid.cls]) : 'obstacle';
-  // The object detector names people and vehicles more reliably.
-  if (S.closest && S.closest.near > 0.5) name = S.closest.name;
+  // Prefer what the ground analysis saw at the blocking point; use the object detector's name only
+  // when that is unclear (it can mistake hanging coats for a person).
+  if (name === 'obstacle' && S.closest && S.closest.near > 0.5) name = S.closest.name;
   if (f0 >= GO_D) return { state: 'go', f0 };
   // A kerb a couple of metres ahead is a reason to steer, not to stop.
   const halt = f0 < STOP_D && !(name === 'kerb' && f0 > 0), side = r => (r.t < 0 ? 'left' : 'right'), pref = navSide();
@@ -248,6 +252,9 @@ function decide({ rays, maxT }) {
   // 1. A clear direction within view: veer towards the one closest to straight ahead.
   const clear = rays.filter(r => r.free != null && r.free >= GO_D).sort((a, b) => score(a) - score(b));
   if (clear.length) return { state: 'veer', dir: side(clear[0]), big: Math.abs(clear[0].t) > rad(9), halt, name, f0 };
+  // 1b. Nothing fully clear, but clearly more room one way: head towards the most room.
+  const roomy = rays.filter(r => r.free != null && r.free >= Math.max(STOP_D + 0.4, f0 + 1)).sort((a, b) => b.free - a.free || score(a) - score(b));
+  if (roomy.length) return { state: 'veer', dir: side(roomy[0]), big: Math.abs(roomy[0].t) > rad(9), halt, name, f0 };
   // 2. An opening seen a moment ago while sweeping the phone (needs the compass).
   const mem = openInMemory(maxT);
   if (mem != null) return { state: 'turn', dir: mem < 0 ? 'left' : 'right', mem: Math.abs(Math.round(mem / 5) * 5), halt, name, f0 };
@@ -263,7 +270,7 @@ function guideText(d) {
     case 'go': return 'Go straight.';
     case 'veer': return d.halt ? `Stop. ${N} ahead. Then ${d.big ? 'go' : 'bear'} ${d.dir}.` : `${N} ahead. ${d.big ? 'Go' : 'Bear'} ${d.dir}.`;
     case 'turn': return `${d.halt ? 'Stop. ' : ''}${N} ahead. ${d.mem ? 'Way open to your' : 'Path turns'} ${d.dir}. Turn ${d.dir} slowly.`;
-    case 'slow': return `${N} in ${Math.round(d.f0)} metres. Slow down.`;
+    case 'slow': return `${N} in ${d.f0 < 2.5 ? 'about ' + (Math.round(d.f0 * 2) / 2) : Math.round(d.f0)} metres. Slow down.`;
     case 'stop': return `Stop. ${N} ahead. Sweep the phone slowly left and right to find a way.`;
     default: return 'Point the phone straight ahead.';
   }
@@ -300,6 +307,8 @@ function guide() {
     if (every && now - G.said > every) speakGuide(d, false);
   }
   recGuide(d, false);
+  // Held perfectly upright, the camera can't see the floor within ~2 m of your feet.
+  if (S.hasTilt && S.pitch < 8 && S.mode !== 'bus') say('Tilt the phone a little down, so I can see the floor near your feet.', { key: 'tilt-down', cooldown: 45000 });
   if (S.mode !== 'crossing' && G.feet === SEG.road) say('You may be on the road.', { key: 'onroad', cooldown: 15000 });
 }
 function speakGuide(d, changed) {
@@ -785,9 +794,9 @@ function drawScene(W, H) {
   for (const r of G.rays) {
     if (r.free == null) continue;
     const a = projectF(r.start * Math.sin(r.t), r.start * Math.cos(r.t), g);
-    const e = Math.max(r.start, r.free);
-    const b = projectF(e * Math.sin(r.t), e * Math.cos(r.t), g) || a;
     if (!a) continue;
+    const e = Math.max(r.start + 0.3, r.free); // blocked straight away: still draw a short red stub
+    const b = projectF(e * Math.sin(r.t), e * Math.cos(r.t), g) || a;
     octx.strokeStyle = r.free >= GO_D ? '#3ddc84' : r.free >= STOP_D ? '#ffd400' : '#ff4d4d';
     octx.lineWidth = r.k === 0 ? Math.max(6, W / 90) : Math.max(3, W / 220);
     octx.beginPath(); octx.moveTo(a[0] * W, a[1] * H); octx.lineTo(b[0] * W, b[1] * H); octx.stroke();
@@ -851,6 +860,7 @@ async function askSensors() {
     if (typeof e.beta === 'number' && Math.abs(e.gamma || 0) < 45) {
       const p = Math.max(-40, Math.min(70, 90 - e.beta));
       S.pitch = S.pitch * 0.85 + p * 0.15;
+      S.hasTilt = true;
     }
   };
   window.addEventListener('deviceorientationabsolute', onOri);

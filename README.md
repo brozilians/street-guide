@@ -50,7 +50,7 @@ The simplest free option is GitHub Pages:
 5. Optional: **Share → Add to Home Screen** (iPhone) or **⋮ → Add to Home screen** (Android) so it opens full screen like an app.
 
 Tips for testing:
-- Hold the phone **upright** at chest height, camera facing forward. Distances assume this.
+- Hold the phone at chest height, camera facing forward and **tilted slightly down** (about 15–20°), so it can see the floor near your feet. It will remind you if it's held perfectly upright.
 - Use headphones (bone-conduction ones keep your ears open to traffic) so the beeps come from left or right.
 - Keep the screen on: iPhone stops the camera when the phone locks.
 - Turn off the silent switch if you hear nothing.
@@ -82,10 +82,10 @@ Everything runs on the phone; video frames are not sent anywhere.
 - **Object recognition:** TensorFlow.js running COCO-SSD (MobileNet v2) for people, vehicles, bikes, dogs,
   traffic lights and buses, so they get proper names, side warnings, light colours and bus numbers.
 - **Guidance:** a fan of 15 walking lines, each as wide as your body (checked every 12 cm across),
-  is traced over the ground to see how far each stays walkable. Straight clear for 4 m = "Go straight";
+  is traced over the ground to see how far each stays walkable. Straight clear for 2.5 m = "Go straight";
   otherwise the clear line closest to straight ahead gives "Bear/Go left/right"; otherwise an opening
   remembered from the last 6 seconds of compass directions gives "Way open to your left". Blocked
-  within 2.3 m = "Stop". Instructions change only after being seen in 2–3 analyses in a row, so they
+  within 1.4 m = "Stop". Instructions change only after being seen in 2–3 analyses in a row, so they
   don't flicker; obstacles count immediately, "clear" only once it persists.
 - **Distance:** from where things meet the ground, using the camera's field of view, your height and the
   phone's tilt sensor; for people, also from their height in the picture. Expect about ±30%. The phone can't
