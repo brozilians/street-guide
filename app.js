@@ -293,11 +293,13 @@ function guide() {
     G.key = key; G.dcs = d;
     showGuide(d);
     speakGuide(d, true);
+    recGuide(d, true);
   } else if (key === G.key) {                                // same instruction: refresh, repeat now and then
     G.dcs = d;
     const every = urgent ? 3000 : { veer: 4000, turn: 4000, slow: 5000, unknown: 12000 }[d.state];
     if (every && now - G.said > every) speakGuide(d, false);
   }
+  recGuide(d, false);
   if (S.mode !== 'crossing' && G.feet === SEG.road) say('You may be on the road.', { key: 'onroad', cooldown: 15000 });
 }
 function speakGuide(d, changed) {
@@ -974,6 +976,84 @@ function endRoute(silent) {
   if (silent !== true) say('Route ended.', { urgent: true, cooldown: 0 });
 }
 
+// ---------- Walk recorder (for finding and fixing mistakes) ----------
+// Keeps, on this phone only, a small snapshot with the analysis drawn on it plus the raw numbers behind
+// each instruction: at every change and every 1.5 s. "Mark a mistake" flags the moment. "Save recording"
+// downloads one HTML file that can be opened in any browser and sent to the developer.
+const REC = { on: false, items: [], lastSnap: 0, started: 0, marks: 0 };
+const REC_MAX = 500;
+const recCanvas = document.createElement('canvas');
+function recSnap() {
+  const W = video.videoWidth, H = video.videoHeight;
+  if (!W || !H) return null;
+  recCanvas.width = 240; recCanvas.height = Math.round(240 * H / W);
+  const c = recCanvas.getContext('2d');
+  c.drawImage(video, 0, 0, recCanvas.width, recCanvas.height);
+  c.drawImage(overlay, 0, 0, recCanvas.width, recCanvas.height);
+  return recCanvas.toDataURL('image/jpeg', 0.6);
+}
+function b64(u8) {
+  let out = '';
+  for (let i = 0; i < u8.length; i += 0x8000) out += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000));
+  return btoa(out);
+}
+function recEntry(kind, d) {
+  return {
+    t: Math.round(performance.now() - REC.started), kind, mode: S.mode,
+    state: d ? d.state : null, dir: d && d.dir || null, halt: !!(d && d.halt), name: d && d.name || null,
+    text: d ? guideText(d) : null,
+    free: G.rays ? G.rays.map(r => (r.free == null ? null : +r.free.toFixed(2))) : null,
+    pitch: +S.pitch.toFixed(1), heading: S.heading == null ? null : Math.round(S.heading), height: S.height,
+    feet: G.feet >= 0 ? SEG.labels[G.feet] : null,
+    mask: SEG.mask ? b64(SEG.mask) : null, mw: SEG.w, mh: SEG.h, fw: SEG.frameW, fh: SEG.frameH, segMs: SEG.ms,
+    img: recSnap(),
+  };
+}
+function recGuide(d, changed) {
+  if (!REC.on || !S.running) return;
+  const now = performance.now();
+  if (!changed && now - REC.lastSnap < 1500) return;
+  REC.lastSnap = now;
+  REC.items.push(recEntry(changed ? 'change' : 'tick', d));
+  // Stay within memory: drop the oldest routine snapshot, never a marked moment.
+  if (REC.items.length > REC_MAX) { const i = REC.items.findIndex(x => x.kind === 'tick'); REC.items.splice(i >= 0 ? i : 0, 1); }
+  recUI();
+}
+function recMark() {
+  if (!REC.on) return;
+  if (!S.running) return say('Start the guide first.', { urgent: true, cooldown: 0 });
+  REC.items.push(recEntry('mark', G.dcs));
+  REC.marks++;
+  recUI();
+  say('Marked.', { urgent: true, cooldown: 0 });
+}
+function recUI() {
+  $('#recCount').textContent = `${REC.items.length} snapshots, ${REC.marks} mistake${REC.marks === 1 ? '' : 's'} marked`;
+}
+function recSave() {
+  if (!REC.items.length) return say('Nothing recorded yet.', { urgent: true, cooldown: 0 });
+  const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  const when = new Date();
+  const cards = REC.items.map((x, i) => `<figure class="${x.kind}"><img src="${x.img || ''}" alt=""><figcaption><b>#${i} ${(x.t / 1000).toFixed(1)} s ${x.kind === 'mark' ? '· MARKED MISTAKE' : x.kind === 'change' ? '· new instruction' : ''}</b><br>${esc(x.text)}<br><small>free: ${esc((x.free || []).map(f => f == null ? '-' : f.toFixed(1)).join(' '))}<br>tilt ${esc(x.pitch)}° · heading ${esc(x.heading)} · on ${esc(x.feet)} · ${esc(x.mode)}</small></figcaption></figure>`).join('');
+  const data = JSON.stringify({ version: 1, saved: when.toISOString(), ua: navigator.userAgent, items: REC.items.map(({ img, ...rest }) => rest) }).replace(/</g, '\\u003c');
+  const html = `<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Street Guide recording ${esc(when.toLocaleString())}</title>
+<style>body{font:15px/1.4 system-ui,sans-serif;margin:16px;background:#111;color:#eee}.g{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:12px}figure{margin:0;background:#222;border-radius:8px;overflow:hidden;border:3px solid #222}figure.mark{border-color:#ff4d4d}figure.change{border-color:#ffd400}img{width:100%;display:block}figcaption{padding:8px}small{color:#aaa}</style></head>
+<body><h1>Street Guide recording</h1><p>${esc(when.toLocaleString())} · ${REC.items.length} snapshots · ${REC.marks} marked mistakes (red border) · yellow border = instruction changed</p>
+<div class="g">${cards}</div><script type="application/json" id="data">${data}</script></body></html>`;
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([html], { type: 'text/html' }));
+  a.download = `street-guide-recording-${when.getFullYear()}${String(when.getMonth() + 1).padStart(2, '0')}${String(when.getDate()).padStart(2, '0')}-${String(when.getHours()).padStart(2, '0')}${String(when.getMinutes()).padStart(2, '0')}.html`;
+  document.body.append(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(a.href), 60000);
+  say('Recording saved.', { urgent: true, cooldown: 0 });
+}
+function recToggle(on) {
+  REC.on = on;
+  $('#recPanel').hidden = !on;
+  if (on && !REC.items.length) REC.started = performance.now();
+  recUI();
+}
+
 // ---------- UI wiring ----------
 function modeLabel() { return { walk: 'Walk', crossing: 'Crossing', bus: 'Bus' }[S.mode]; }
 function setMode(m, announce) {
@@ -1002,6 +1082,10 @@ $('#whichWay').addEventListener('click', whichWay);
 $('#repeat').addEventListener('click', () => { const N = S.nav; if (N) say(instruction(N.steps[N.idx] || N.steps.at(-1)), { urgent: true, cooldown: 0 }); });
 $('#endRoute').addEventListener('click', () => endRoute());
 const optVoice = $('#optVoice'), optBeeps = $('#optBeeps'), optRate = $('#optRate');
+$('#optRecord').addEventListener('change', e => recToggle(e.target.checked));
+$('#recMark').addEventListener('click', recMark);
+$('#recSave').addEventListener('click', recSave);
+$('#recClear').addEventListener('click', () => { REC.items = []; REC.marks = 0; REC.started = performance.now(); recUI(); say('Recording cleared.', { urgent: true, cooldown: 0 }); });
 const optHeight = $('#optHeight');
 optHeight.value = S.height;
 optHeight.addEventListener('change', () => { const v = +optHeight.value; if (v >= 100 && v <= 220) { S.height = v; saveSettings(); } });
@@ -1012,5 +1096,5 @@ optRate.addEventListener('change', () => { S.rate = +optRate.value; saveSettings
 setMode(S.mode, false);
 
 // Expose a few internals for automated tests only.
-window.__sg = { S, SEG, G, analyse, lightColour, instruction, dist, bearing, castRays, decide, guide, guideText, resetGuide };
+window.__sg = { S, SEG, G, REC, recSave, analyse, lightColour, instruction, dist, bearing, castRays, decide, guide, guideText, resetGuide };
 }

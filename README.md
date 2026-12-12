@@ -59,6 +59,15 @@ Tips for testing:
 - Set your height in Settings: distances are worked out from how high the phone is.
 - First start downloads about 11 MB of models, and the first text reading about 5 MB more.
 
+## Recording a test walk (to help improve it)
+
+1. Open **Settings** and tick **Record this walk**.
+2. Tap **Start guide** and walk as usual. Whenever it says something wrong or misses something,
+   tap the big **Mark a mistake** button.
+3. Tap **Save recording**. You get one `.html` file you can open in any browser to look through.
+4. Send that file to whoever is improving the app. It contains small pictures from your camera, so only share it
+   with people you trust, and don't upload it to a public repository.
+
 ## How it works
 
 Everything runs on the phone; video frames are not sent anywhere.

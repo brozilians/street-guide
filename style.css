@@ -20,6 +20,7 @@ button:focus-visible,input:focus-visible,summary:focus-visible{outline:4px solid
 .big.on{background:var(--danger);border-color:var(--danger);color:#fff}
 .modes,.row{display:grid;grid-template-columns:repeat(auto-fit,minmax(0,1fr));gap:8px;margin:12px 0}
 .modes button[aria-checked=true]{background:#fff;color:#000;border-color:#fff}
+.big.mark{background:#fff;border-color:#fff;color:#000}
 .panel{background:var(--panel);border:2px solid var(--line);border-radius:12px;padding:12px;margin:12px 0}
 summary{font-weight:700;font-size:20px;min-height:44px;display:flex;align-items:center;cursor:pointer}
 label{display:block;font-weight:700;margin:8px 0 4px}
