@@ -82,10 +82,10 @@ Everything runs on the phone; video frames are not sent anywhere.
 - **Object recognition:** TensorFlow.js running COCO-SSD (MobileNet v2) for people, vehicles, bikes, dogs,
   traffic lights and buses, so they get proper names, side warnings, light colours and bus numbers.
 - **Guidance:** a fan of 15 walking lines, each as wide as your body (checked every 12 cm across),
-  is traced over the ground to see how far each stays walkable. Straight clear for 2.5 m = "Go straight";
+  is traced over the ground to see how far each stays walkable. Straight clear for 2.5 m indoors (4 m outdoors) = "Go straight";
   otherwise the clear line closest to straight ahead gives "Bear/Go left/right"; otherwise an opening
   remembered from the last 6 seconds of compass directions gives "Way open to your left". Blocked
-  within 1.4 m = "Stop". Instructions change only after being seen in 2–3 analyses in a row, so they
+  within 1.4 m indoors (2 m outdoors) = "Stop". Indoors or outdoors is decided from what you are standing on (floor or rug vs pavement, road, grass). Instructions change only after being seen in 2–3 analyses in a row, so they
   don't flicker; obstacles count immediately, "clear" only once it persists.
 - **Distance:** from where things meet the ground, using the camera's field of view, your height and the
   phone's tilt sensor; for people, also from their height in the picture. Expect about ±30%. The phone can't

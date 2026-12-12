@@ -138,9 +138,13 @@ function pumpSeg() {
 //   stop   - blocked within STOP_D metres, no way round in view        "Stop. Wall ahead. Turn slowly to find a way."
 // veer/turn also carry "halt" when the obstacle is already very close: "Stop. Wall ahead. Then go left."
 const HALF_WIDTH = 0.25; // metres either side of your centre line: 50 cm fits doorways and hallways
-// Tuned for indoors too, where rooms and hallways are only a few metres long:
-// "go" needs GO_D metres of clear floor, "stop" when something is closer than STOP_D.
-const GO_D = 2.5, STOP_D = 1.4, MAX_D = 8, RAYS = 7; // 2*RAYS+1 directions
+// "go" needs GO_D metres of clear ground, "stop" when something is closer than STOP_D.
+// Indoors rooms and hallways are only a few metres long; outdoors you walk faster and things move,
+// so the distances follow what you are standing on.
+const INDOOR = { go: 2.5, stop: 1.4 }, OUTDOOR = { go: 4, stop: 2 };
+const OUTDOOR_GROUND = ['sidewalk', 'road', 'grass', 'earth', 'field', 'sand', 'path', 'runway', 'dirt track', 'land'];
+let GO_D = INDOOR.go, STOP_D = INDOOR.stop;
+const MAX_D = 8, RAYS = 7; // 2*RAYS+1 directions
 const G = { key: '', cand: '', count: 0, said: 0, at: 0, dcs: null, rays: null, smooth: [], feet: -1 };
 // Short memory of what was seen in each compass direction (5° bins), so openings seen while
 // sweeping the phone can be suggested after it points elsewhere. The camera only sees ~40° across.
@@ -167,6 +171,10 @@ function castRays() {
     const v = mask[r * w + c]; feetCount.set(v, (feetCount.get(v) || 0) + 1);
   }
   G.feet = top1(feetCount);
+  if (G.feet >= 0 && SEG.walk[G.feet]) {
+    const lim = OUTDOOR_GROUND.includes(SEG.labels[G.feet]) ? OUTDOOR : INDOOR;
+    GO_D = lim.go; STOP_D = lim.stop;
+  }
   // On the pavement the road counts as "not walkable", which keeps you off it (not in Crossing mode).
   const avoidRoad = S.mode !== 'crossing' && G.feet !== SEG.road;
   const ok = v => walk[v] === 1 && !(avoidRoad && v === SEG.road);
