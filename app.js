@@ -23,11 +23,11 @@ const S = {
 // Settings remembered on this phone
 try {
   const saved = JSON.parse(localStorage.getItem('sg-settings') || '{}');
-  Object.assign(S, pick(saved, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height', 'gpu']));
+  Object.assign(S, pick(saved, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height', 'gpu', 'carry']));
 } catch {}
 function pick(o, keys) { const r = {}; for (const k of keys) if (k in o) r[k] = o[k]; return r; }
 function saveSettings() {
-  try { localStorage.setItem('sg-settings', JSON.stringify(pick(S, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height', 'gpu']))); } catch {}
+  try { localStorage.setItem('sg-settings', JSON.stringify(pick(S, ['voice', 'beeps', 'rate', 'busRoute', 'mode', 'height', 'gpu', 'carry']))); } catch {}
 }
 
 // COCO classes we care about, with spoken names. Others are ignored.
@@ -93,7 +93,7 @@ async function initSeg() {
     SEG.labels = Object.keys(cfg.id2label).sort((a, b) => a - b).map(k => cfg.id2label[k].trim());
     SEG.walk = new Uint8Array(SEG.labels.length);
     for (const n of WALK_NAMES) { const i = SEG.labels.indexOf(n); if (i >= 0) SEG.walk[i] = 1; }
-    SEG.road = SEG.labels.indexOf('road');
+    SEG.road = SEG.labels.indexOf('road'); SEG.tree = SEG.labels.indexOf('tree');
     SEG.paved = new Uint8Array(SEG.labels.length); SEG.soft = new Uint8Array(SEG.labels.length);
     for (const n of ['floor', 'road', 'sidewalk', 'path', 'runway', 'rug']) SEG.paved[SEG.labels.indexOf(n)] = 1;
     for (const n of ['grass', 'earth', 'field', 'sand', 'dirt track', 'land']) SEG.soft[SEG.labels.indexOf(n)] = 1;
@@ -105,6 +105,8 @@ async function initSeg() {
       else if (m.type === 'note') console.warn(m.message);
       else if (m.type === 'mask') {
         Object.assign(SEG, { busy: false, mask: m.mask, w: m.w, h: m.h, ms: m.ms });
+        fixWater();
+        learnSelf();
         if (S.running) { guide(); pumpSeg(); } // start the next frame straight away
       } else if (m.type === 'error') {
         console.error('segmentation:', m.message);
@@ -129,6 +131,91 @@ function segFailed() {
   SEG.failed = true; SEG.ready = false;
   say('Ground analysis could not load, so walls and poles will not be detected. Check your internet connection and restart.', { urgent: true, cooldown: 0 });
 }
+
+// Wet tarmac and puddles often look like "water" to the ground analysis. A patch of water that is
+// mostly surrounded by pavement or path is a wet patch, not a pond or river: treat it as the
+// surface around it, and mention it now and then. Ponds and rivers are edged by grass, trees or banks.
+let WATER = null;
+function fixWater() {
+  const { mask, w, h } = SEG, paved = SEG.paved;
+  if (!WATER) { WATER = new Uint8Array(SEG.labels.length); for (const n of ['water', 'sea', 'river', 'lake']) WATER[SEG.labels.indexOf(n)] = 1; }
+  const seen = new Uint8Array(w * h);
+  let wetAhead = 0;
+  for (let s0 = 0; s0 < w * h; s0++) {
+    if (seen[s0] || !WATER[mask[s0]]) continue;
+    const blob = [s0], edge = new Map(); seen[s0] = 1;
+    let pavedEdge = 0, otherEdge = 0;
+    for (let k = 0; k < blob.length; k++) {
+      const i = blob[k], c = i % w;
+      for (const j of [i - w, i + w, c > 0 ? i - 1 : -1, c < w - 1 ? i + 1 : -1]) {
+        if (j < 0 || j >= w * h) continue;
+        const v = mask[j];
+        if (WATER[v]) { if (!seen[j]) { seen[j] = 1; blob.push(j); } continue; }
+        if (paved[v]) { pavedEdge++; edge.set(v, (edge.get(v) || 0) + 1); } else otherEdge++;
+      }
+    }
+    if (pavedEdge < 4 || pavedEdge < 0.6 * (pavedEdge + otherEdge)) continue;
+    const to = top1(edge);
+    for (const i of blob) {
+      mask[i] = to;
+      const r = (i / w) | 0, c = i % w;
+      if (r > h * 0.45 && c > w * 0.3 && c < w * 0.7) wetAhead++;
+    }
+  }
+  if (S.running && wetAhead > w * h * 0.02 && S.mode !== 'bus')
+    say('Wet ground or a puddle ahead.', { key: 'wet', cooldown: 60000 });
+}
+
+// Something you push or walk with (buggy, wheelchair, walker, guide dog) sits at the bottom of the
+// picture and moves with you. With the setting on: if an object-like area has been touching the bottom
+// edge almost all the time for the last ~2 seconds, it's yours, and the one there now is ignored.
+// (It moves around as you walk, so position isn't used.) Walls, poles, steps and other fixed things are
+// never ignored, so they still give warnings.
+const CARRY_NAMES = ['person', 'animal', 'car', 'minibike', 'bicycle', 'chair', 'armchair', 'swivel chair', 'seat',
+  'box', 'bench', 'ashcan', 'cradle', 'basket', 'bag', 'plaything', 'stool', 'case', 'apparel', 'blanket', 'cushion', 'pillow', 'ottoman', 'sofa', 'tray'];
+let CARRY = null, SELF = null, selfScore = 0, selfX = null, selfN = 0;
+function learnSelf() {
+  const { mask, w, h } = SEG;
+  if (!S.carry || !mask) { SELF = null; return; }
+  if (!CARRY) { CARRY = new Uint8Array(SEG.labels.length); for (const n of CARRY_NAMES) { const i = SEG.labels.indexOf(n); if (i >= 0) CARRY[i] = 1; } }
+  // Object-like areas connected to the bottom edge, within the lower half of the picture.
+  const top = Math.floor(h * 0.5), comp = new Int16Array(w * h).fill(-1), comps = [];
+  for (let c0 = 0; c0 < w; c0++) {
+    const s0 = (h - 1) * w + c0;
+    if (comp[s0] >= 0 || !CARRY[mask[s0]]) continue;
+    const id = comps.length, cells = [s0]; comp[s0] = id;
+    let bx = 0, bn = 0;
+    for (let k = 0; k < cells.length; k++) {
+      const i = cells[k], r = (i / w) | 0, c = i % w;
+      if (r === h - 1) { bx += c; bn++; }
+      for (const j of [i - w, i + w, c > 0 ? i - 1 : -1, c < w - 1 ? i + 1 : -1]) {
+        if (j < 0 || j >= w * h || comp[j] >= 0 || ((j / w) | 0) < top || !CARRY[mask[j]]) continue;
+        comp[j] = id; cells.push(j);
+      }
+    }
+    comps.push({ n: cells.length, x: bx / bn / w });
+  }
+  const big = comps.filter(o => o.n >= w * h * 0.01);
+  const step = Math.max(1, Math.round((SEG.ms || 250) / 250)); // count by time, not frames
+  // The one most like what we've been seeing: same side of the picture.
+  const near = big.length ? big.reduce((a, b) => (selfX == null ? b.n > a.n : Math.abs(b.x - selfX) < Math.abs(a.x - selfX)) ? b : a) : null;
+  if (near && (selfX == null || Math.abs(near.x - selfX) < 0.2)) {
+    selfScore = Math.min(30, selfScore + 2 * step);
+    selfX = selfX == null ? near.x : selfX * 0.8 + near.x * 0.2;
+    // Typical size, learned slowly; a sudden much bigger area means something new has joined it.
+    if (near.n < selfN * 3 || selfN === 0) selfN = selfN ? selfN * 0.9 + near.n * 0.1 : near.n;
+  } else {
+    selfScore = Math.max(0, selfScore - step);
+    if (!selfScore) { selfX = null; selfN = 0; }
+  }
+  if (selfScore < 16) { SELF = null; return; } // about 2 s with it there
+  SELF = new Uint8Array(w * h);
+  comps.forEach((o, id) => {
+    if (Math.abs(o.x - selfX) >= 0.2 || o.n > selfN * 3) return; // different place, or suddenly bigger: not ignored
+    for (let i = 0; i < comp.length; i++) if (comp[i] === id) SELF[i] = 1;
+  });
+}
+const isSelf = i => SELF != null && SELF[i] === 1;
 
 function pumpSeg() {
   if (!SEG.ready || SEG.busy || video.readyState < 2) return;
@@ -199,12 +286,22 @@ function castRays() {
   }
   third = lower / 3;
   G.softFrac = soft / lower;
-  // Grass on BOTH sides and no cars seen for 10 s: a park path, not a road (a pavement with a grass strip
-  // beside a real road keeps its kerb warnings).
-  G.parkLike = softL / third >= 0.2 && softR / third >= 0.2 && performance.now() - (S.lastVehicleAt || -1e9) > 10000;
+  // Grass (or trees) on BOTH sides of the way in many rows, and no cars seen for 10 s: a park path,
+  // not a road (a pavement with a grass strip beside a real road keeps its kerb warnings).
+  let both = 0, rows = 0;
+  for (let r = h >> 1; r < h; r++) {
+    let l = false, rt = false; rows++;
+    for (let c = 0; c < w; c++) { const v = mask[r * w + c]; if (SEG.soft[v] || v === SEG.tree) { if (c < w / 2) l = true; else rt = true; } }
+    if (l && rt) both++;
+  }
+  const sinceCar = performance.now() - (S.lastVehicleAt || -1e9);
+  G.parkLike = ((softL / third >= 0.2 && softR / third >= 0.2) || both / rows >= 0.3) && sinceCar > 10000;
   G.follow = SEG.paved[G.feet] === 1 && G.softFrac >= 0.1;
   // On the pavement the road counts as "not walkable", which keeps you off it (not in Crossing mode).
-  const avoidRoad = S.mode !== 'crossing' && G.feet !== SEG.road && !G.parkLike;
+  // On a "path" (rather than a pavement) the model's road/path border is usually just a change in the
+  // tarmac: only keep off the road there if cars have been around in the last 30 s.
+  const avoidRoad = S.mode !== 'crossing' && G.feet !== SEG.road && !G.parkLike &&
+    !(G.feet === SEG.labels.indexOf('path') && sinceCar > 30000);
   const ok = v => walk[v] === 1 && !(avoidRoad && v === SEG.road);
   const rays = [];
   for (let k = -RAYS; k <= RAYS; k++) {
@@ -216,8 +313,8 @@ function castRays() {
       for (let j = 0; j < OFFSETS.length; j++) {
         const o = OFFSETS[j], pt = projectF(d * s + o * c, d * c - o * s, g);
         if (!pt) { out++; continue; }
-        const v = mask[Math.floor(pt[1] * h) * w + Math.floor(pt[0] * w)];
-        if (!ok(v)) { bad++; lab = v; }
+        const idx = Math.floor(pt[1] * h) * w + Math.floor(pt[0] * w), v = mask[idx];
+        if (!ok(v) && !isSelf(idx)) { bad++; lab = v; }
         if (j >= 1 && j <= 3 && SEG.paved[v]) pavedHere++; // the middle three samples
       }
       if (out) { if (!seen) continue; exit = true; break; } // too close to see yet / left the picture
@@ -278,14 +375,34 @@ function navSide() {
   return d < 25 ? (m.includes('left') ? 'left' : m.includes('right') ? 'right' : null) : null;
 }
 
+const INDOOR_THINGS = new Set(['chair', 'armchair', 'swivel chair', 'box', 'cabinet', 'table', 'desk', 'sofa', 'bed',
+  'wardrobe', 'chest of drawers', 'shelf', 'bookcase', 'counter', 'kitchen island', 'case', 'cushion', 'pillow', 'ottoman', 'stool', 'cradle']);
+function blockerFromDetector(f0) {
+  if (!S.objs || !SEG.frameW || f0 > MAX_D) return null;
+  const pt = projectF(0, Math.max(f0, 0.5), geom());
+  if (!pt) return null;
+  const x = pt[0] * SEG.frameW, y = pt[1] * SEG.frameH;
+  const p = S.objs.find(o => o.cls === 'person' && o.score >= 0.6 &&
+    x >= o.box[0] - 20 && x <= o.box[0] + o.box[2] + 20 && y >= o.box[1] && y <= o.box[1] + o.box[3] + 30);
+  return p ? p.name : null;
+}
+
 function decide({ rays, maxT }) {
   const mid = rays[RAYS];
+  // Pointing at your feet, the camera sees no context and the ground analysis guesses wildly.
+  if (S.hasTilt && S.pitch > 50) return { state: 'unknown', down: true };
   if (mid.free == null) return { state: 'unknown' };
   const f0 = mid.free;
   let name = mid.cls >= 0 ? spoken(SEG.labels[mid.cls]) : 'obstacle';
-  // Prefer what the ground analysis saw at the blocking point; use the object detector's name only
-  // when that is unclear (it can mistake hanging coats for a person).
-  if (name === 'obstacle' && S.closest && S.closest.near > 0.5) name = S.closest.name;
+  // Outdoors, furniture names are usually a misreading (a person's coat seen as a chair, a buggy as a
+  // box): just say "obstacle".
+  if (OUTDOOR_GROUND.includes(SEG.labels[G.feet]) && INDOOR_THINGS.has(SEG.labels[mid.cls])) name = 'obstacle';
+  // The object detector is surer about people: use its name when it sees one where the way is blocked.
+  const who = blockerFromDetector(f0);
+  if (who) name = who;
+  // Otherwise prefer what the ground analysis saw; the object detector's name only when that is
+  // unclear (it can mistake hanging coats for a person).
+  else if (name === 'obstacle' && S.closest && S.closest.near > 0.5) name = S.closest.name;
   const side = r => (r.t < 0 ? 'left' : 'right'), pref = navSide();
   const onPath = r => G.follow && r.stay != null && r.stay >= GO_D;
   const score = r => Math.abs(r.t) - (pref && side(r) === pref ? rad(6) : 0) - (onPath(r) ? rad(10) : 0);
@@ -329,7 +446,7 @@ function guideText(d) {
     case 'turn': return `${d.halt ? 'Stop. ' : ''}${N} ahead. ${d.mem ? 'Way open to your' : 'Path turns'} ${d.dir}. Turn ${d.dir} slowly.`;
     case 'slow': return `${N} in ${d.f0 < 2.5 ? 'about ' + (Math.round(d.f0 * 2) / 2) : Math.round(d.f0)} metres. Slow down.`;
     case 'stop': return `Stop. ${N} ahead. Sweep the phone slowly left and right to find a way.`;
-    default: return 'Point the phone straight ahead.';
+    default: return d.down ? 'Raise the phone. It is pointing at the ground.' : 'Point the phone straight ahead.';
   }
 }
 const GUIDE_SIGN = {
@@ -564,9 +681,19 @@ function analyse(preds, W, H) {
     if (metres != null) metres = Math.max(1, Math.round(metres));
     const side = cx < 0.33 ? 'left' : cx > 0.67 ? 'right' : 'ahead';
     const inPath = x / W < 0.7 && (x + w) / W > 0.3;
-    out.push({ cls: p.class, name, score: p.score, cx, near, side, inPath, metres, box: p.bbox });
+    out.push({ cls: p.class, name, score: p.score, cx, near, side, inPath, metres, cutOff, box: p.bbox });
   }
   return out;
+}
+
+// With the carry setting on: is this detection mostly the buggy (or dog) you walk with?
+function overSelf(o, W, H) {
+  if (!SELF || !S.carry) return false;
+  const { w, h } = SEG, [x, y, bw, bh] = o.box;
+  let n = 0, hit = 0;
+  for (let r = Math.floor(y / H * h); r < Math.min(h, Math.ceil((y + bh) / H * h)); r++)
+    for (let c = Math.floor(x / W * w); c < Math.min(w, Math.ceil((x + bw) / W * w)); c++) { n++; if (isSelf(r * w + c)) hit++; }
+  return n > 0 && hit / n >= 0.3;
 }
 
 function where(o) { return o.side === 'ahead' ? 'ahead' : `on your ${o.side}`; }
@@ -574,13 +701,16 @@ function where(o) { return o.side === 'ahead' ? 'ahead' : `on your ${o.side}`; }
 function process(preds) {
   const W = video.videoWidth, H = video.videoHeight;
   if (!W || !H) return;
-  const objs = analyse(preds, W, H);
+  const objs = analyse(preds, W, H).filter(o => !overSelf(o, W, H));
   S.objs = objs;
 
   const inPath = objs.filter(o => o.inPath && o.near > 0.3 && !(S.mode === 'bus' && o.cls === 'bus')).sort((a, b) => b.near - a.near);
   S.closest = inPath[0] || null;
 
-  if (objs.some(o => VEHICLES.has(o.cls) && o.cls !== 'bicycle')) S.lastVehicleAt = performance.now();
+  // A real car or motorbike shows up further away first; something at your feet that looks like one
+  // is usually a buggy or a bin, so it doesn't count when deciding whether this is a park path.
+  if (objs.some(o => VEHICLES.has(o.cls) && o.cls !== 'bicycle' && !o.cutOff && (o.metres == null || o.metres >= 3)))
+    S.lastVehicleAt = performance.now();
   fastWarn();
   obstacleCues(objs, inPath);
   lightCue(objs);
@@ -1100,7 +1230,7 @@ function recEntry(kind, d) {
     text: d ? guideText(d) : null,
     free: G.rays ? G.rays.map(r => (r.free == null ? null : +r.free.toFixed(2))) : null,
     pitch: +S.pitch.toFixed(1), heading: S.heading == null ? null : Math.round(S.heading), height: S.height,
-    feet: G.feet >= 0 ? SEG.labels[G.feet] : null,
+    feet: G.feet >= 0 ? SEG.labels[G.feet] : null, carry: !!S.carry,
     mask: SEG.mask ? b64(SEG.mask) : null, mw: SEG.w, mh: SEG.h, fw: SEG.frameW, fh: SEG.frameH, segMs: SEG.ms, backend: SEG.backend,
     img: recSnap(),
   };
@@ -1182,6 +1312,9 @@ $('#optRecord').addEventListener('change', e => recToggle(e.target.checked));
 $('#recMark').addEventListener('click', recMark);
 $('#recSave').addEventListener('click', recSave);
 $('#recClear').addEventListener('click', () => { REC.items = []; REC.marks = 0; REC.started = performance.now(); recUI(); say('Recording cleared.', { urgent: true, cooldown: 0 }); });
+const optCarry = $('#optCarry');
+optCarry.checked = !!S.carry;
+optCarry.addEventListener('change', () => { S.carry = optCarry.checked; SELF = null; selfScore = 0; selfX = null; selfN = 0; saveSettings(); });
 const optGpu = $('#optGpu');
 optGpu.checked = S.gpu !== false;
 optGpu.addEventListener('change', () => { S.gpu = optGpu.checked; saveSettings(); restartSeg(); });
@@ -1195,5 +1328,5 @@ optRate.addEventListener('change', () => { S.rate = +optRate.value; saveSettings
 setMode(S.mode, false);
 
 // Expose a few internals for automated tests only.
-window.__sg = { S, SEG, G, REC, recSave, analyse, lightColour, instruction, dist, bearing, castRays, decide, guide, guideText, resetGuide };
+window.__sg = { S, SEG, G, REC, recSave, analyse, lightColour, instruction, dist, bearing, castRays, decide, guide, guideText, resetGuide, learnSelf, fixWater };
 }

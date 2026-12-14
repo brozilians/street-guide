@@ -101,6 +101,13 @@ Everything runs on the phone; video frames are not sent anywhere.
 - **Bus number and text reading:** Tesseract.js text recognition, done on the phone.
 - **Walking routes:** OpenStreetMap: place search from Nominatim, walking routes from the FOSSGIS OSRM server (`routing.openstreetmap.de`). These free public services are fine for a prototype but not for a real launch.
 
+## Walking with a buggy, wheelchair, walker or guide dog
+
+If something you push or walk with is in the camera's view, tick **I push or walk with something the camera
+sees** in Settings. After about two seconds the app learns that there is always something at the same edge
+of the bottom of the picture, and ignores it. Anything new, much bigger, or on another side (someone
+stepping in front of you) still gives a warning, and so do walls, poles and steps.
+
 ## Graphics chip (WebGPU)
 
 The ground analysis runs on the phone's graphics chip through WebGPU when the browser offers it (Safari on
